@@ -4,11 +4,25 @@
 
 ## 版本约定
 
-- 服务端语义化版本 = `Cargo.toml` 的 `workspace.package.version`，编译期经 `env!("CARGO_PKG_VERSION")` 注入二进制，`GET /v1/health` 可核。
+- 服务端语义化版本 = `VERSION` 与 `constant/paddock.go`（编译期经 `-ldflags` 注入二进制，`GET /v1/health` 与 `GET /api/status` 可核）。
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
-## [Unreleased]
+## [2.0.0] - 2026-11-27
+
+全栈重构版：参照 NewAPI 架构将 Paddock 服务端与管理控制台重写为 **Go 1.26 + React 19 + TypeScript + Rsbuild + Tailwind CSS 4**，在保持移动端 `/v1/*` 契约、Bot Webhook 与既有 PostgreSQL 数据 100% 兼容的前提下实现零感升级。
+
+### Added
+- **Go 1.26 后端架构**（`constant/`、`common/`、`dto/`、`model/`、`service/`、`middleware/`、`controller/`、`router/`）：Gin + `pgx/v5` 连接池 + 嵌入式 SQL 迁移 + 内嵌预压缩 React SPA（`embeds.go`）。
+- **NewAPI 风格多端安全会话**（`0014_admin_sessions_v2.sql`）：15 分钟 HS256 JWT 访问令牌 + `HttpOnly` 轮换 Refresh Cookie（`paddock_refresh_token`）+ `admin_auth_sessions` 多设备管理与单端/全端吊销。
+- **React 19 控制台**：公开排行榜首页、`/sign-in` 登录页（兼顾 `/admin*` 遗留路由跳转）、Recharts 仪表盘概览、车手与圈速/辅助/13 项调教管理、业务事件 + 2000 行实时运行日志终端、个人资料与安全页、站点/QQ/Telegram/规则引擎（元数据驱动）/OSS 迁移进度系统设置。
+- **旧库零感迁移引擎**（`model/migrate.go`）：自动识别历史 Rust `_sqlx_migrations` 记录跳过 `0001`–`0013` 并执行 `0014`，兼容现有 `$argon2id$` 管理员密码与自定义 `configs.bot_message_rules`。
+
+### Changed
+- **多阶段容器构建**（`Dockerfile`）：Stage 1 `oven/bun:1-alpine` 构建前端 → Stage 2 `golang:1.26-alpine` 编译无 CGO 静态二进制 → Stage 3 `alpine:latest` 最小运行镜像（约 55.3 MB）。
+- 移除旧版 Rust / Cargo / askama SSR 代码与依赖（`Cargo.toml`、`paddock-api/`）。
+
+## [1.0.1-post] - 2026-09-12 ~ 11-18（Rust 版后期增量）
 
 ### Added
 - bot 内置动作 **`query_username`（查询用户名）**：群内发「查询用户名」严格匹配 → 按发言者群身份反查账号回复用户名（单聊引导回群）；预设规则 `preset-query-name`；模块端围场页新增「忘记用户名？」弹窗

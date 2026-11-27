@@ -1,111 +1,105 @@
 # Ala Mobile Paddock（围场）
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-green)](CHANGELOG.md)
-![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)
+[![Version](https://img.shields.io/badge/version-2.0.0-green)](CHANGELOG.md)
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8)
+![React](https://img.shields.io/badge/React-19-61DAFB)
 
-[F1 手游 Ala Mobile](https://github.com/TakotsuboChen/ala-mobile-tool) 的围场（Paddock）私有服后端：为同名 LSPosed 模块提供**计时赛圈速排行榜**、**账号体系**与 **QQ 群 bot 播报**，并带一个浏览器可用的管理端。
+[F1 手游 Ala Mobile](https://github.com/TakotsuboChen/ala-mobile-tool) 的围场（Paddock）私有服后端与控制台：为同名 LSPosed 模块提供**计时赛圈速排行榜**、**账号体系**、**QQ / Telegram 群 Bot 播报**，以及一套参照 [NewAPI](https://github.com/QuantumNous/new-api) 架构重构的现代化 Web 管理控制台。
 
-> **契约源**：[ala-mobile-tool/docs/PADDOCK_PLAN.md](https://github.com/TakotsuboChen/ala-mobile-tool/blob/main/docs/PADDOCK_PLAN.md) —— 本仓库与模块仓库共用该计划文档作为唯一契约（API 形状、赛道表、积分公式），任何一侧变更必须两边同步。
+> **契约源**：[ala-mobile-tool/docs/design/PADDOCK_PLAN.md](https://github.com/TakotsuboChen/ala-mobile-tool/blob/main/docs/design/PADDOCK_PLAN.md) —— 服务端与模块端共用该设计文档（API 形状、赛道表、积分公式、调教字段），任何一侧契约变更须两边同步。
 
 ## 功能
 
-- **模块 API（`/v1`）** —— 通行证注册（申请即设密，QQ 群校验即建号）、登录（Argon2id，token 90 天滑动）、按码重置密码、个人资料与总积分、头像上传（S3）
-- **计时赛排行榜** —— 总榜 + 分赛道榜；积分公式 `round((N+1−rank)×100/N)`（第一名 100、每名次递减 100/N、虚位第 N+1 名 0），每赛道 × 每游戏版本独立计分后累加（版本 = 独立赛季）
-- **圈速上报** —— 服务端事务内完成留档、最快圈更新与四条件 Toast 判定，判定权不在客户端
-- **QQ bot** —— QQ 官方开放平台 webhook 模式：Ed25519 验签、可编辑的消息规则引擎（触发词/条件 AND/OR/失败文案/快捷变量含 @车手）、破纪录主动播报、注册与重置流、发送队列频控
-- **Web 管理端（`/admin`）** —— 用户/成绩/日志/设置四页：改名、重置密码、成绩增删改与重算、四组可组合筛选 + 输入跳页 + 补录可选游戏版本；业务事件日志与运行日志双视图
-- **双日志系统** —— 业务事件 `app_logs` 表（90 天保留、脱敏）+ 运行日志内存环形缓冲（不改埋点捕获全部 tracing 输出）
+- **模块 API（`/v1`）** —— 通行证注册（申请即设密，群内校验即建号/幂等恢复）、Argon2id 登录（token 90 天滑动）、按码重置密码、车手主页与总积分、头像上传与直连（Garage S3 / 阿里云 OSS）。
+- **计时赛排行榜** —— 总榜（版本 = 独立赛季，各版本独立计分后累加）+ 赛道榜；积分公式 `round((N+1−rank)×100/N)`（第一名 100、每名次递减 100/N、虚位 0），叠加踏板/TC/ABS 辅助加成与零辅助金牌判定。
+- **圈速与调教上报** —— 事务内写 `laps`、刷新 `best_laps`、`records` 与四条件 Toast；完整记录 5 维辅助与 13 项调教浮点参数。
+- **QQ & Telegram Bot（`/qq/*` · `/tg/*`）** —— 共用规则引擎（触发词/条件 AND/OR/独立失败模板/快捷变量含 `{{at_me}}`）、Ed25519 / Secret 鉴权、破纪录主动播报与发送队列频控。
+- **Web 管理控制台（`/` · `/sign-in` · `/dashboard` · 兼容 `/admin*` 重定向）** —— 采用 React 19 + TypeScript + Rsbuild + Tailwind CSS 4 构建，提供公开排行榜首页、仪表盘图表、车手管理、圈速与 13 项调教编辑、审计与 2000 行实时运行日志终端、多端 JWT+Refresh 会话安全页，以及站点 / QQ Bot / Telegram Bot / 规则引擎 / OSS 迁移设置页。
 
 ## 架构
 
 ```
                     ┌─ HTTPS 443（宿主机 openresty/1Panel 反代）
                     ▼
-  ┌───────── 127.0.0.1:8080 ─────────┐
-  │  paddock-api 单二进制（axum）     │
-  │  ├─ /v1/*    模块 API            │
-  │  ├─ /admin/* Web 管理端（SSR）    │
-  │  └─ /qq/*    bot webhook         │──▶ QQ 官方开放平台
-  └──────────┬───────────┬───────────┘
-             ▼           ▼
-      postgres:17    garage (S3)
-      用户/成绩/     头像存储
-      积分/配置      (仅内网 3900)
+  ┌───────── 127.0.0.1:8080 ──────────┐
+  │  paddock-api 单二进制（Go 1.26）    │
+  │  ├─ /v1/*       模块 API           │
+  │  ├─ /qq/*,/tg/* 群 Bot Webhook     │
+  │  ├─ /api/*      管理控制台 API     │
+  │  └─ /*          内嵌 React SPA     │
+  └──────────┬──────────────┬──────────┘
+             ▼              ▼
+      postgres:17      Garage (S3) / 阿里云 OSS
+      用户/成绩/       头像存储与迁移
+      会话/配置
 ```
 
-- **单二进制** `paddock-api`：Rust axum + sqlx（编译期 SQL 校验）+ askama SSR，musl 静态链接（`opt-level="z"` + LTO + strip），2GB 内存 VPS 友好
-- **三容器部署**：app + PostgreSQL 17 + Garage（S3 兼容对象存储）；头像 SigV4 为手写实现（~80 行），不引入 AWS SDK
-- 数据库 schema 迁移经 `sqlx::migrate!` 编译期嵌入，启动时自动执行
+- **单二进制部署**：Go `1.26`（Gin + pgx/v5 + JWT/Refresh）编译期经 `embeds.go` 嵌入 SQL `migrations/` 与 `web/dist/` 预压缩 SPA 产物，基于 `alpine:latest` 运行，镜像体积 ~55 MB。
+- **零感升级兼容**：检测历史 Rust `_sqlx_migrations` 表与现有 `admins`/`configs`/`users` 数据自动跳过已应用迁移并补充 `0014_admin_sessions_v2.sql`，兼容历史 `$argon2id$` 管理员密码与移动端全部旧接口。
 
-## 快速开始（Docker Compose）
+## 快速开始
+
+### Docker Compose
 
 ```bash
 git clone https://github.com/TakotsuboChen/ala-mobile-paddock.git
 cd ala-mobile-paddock
-cp .env.example .env        # 填 POSTGRES_PASSWORD + PADDOCK_ADMIN_PASS（管理端初始密码）
-docker compose up -d        # 栈内含 Caddy（443 自动 HTTPS）；纯反代环境用 deploy/docker-compose.vps.yml
+cp .env.example .env        # 填写 POSTGRES_PASSWORD + PADDOCK_ADMIN_PASS（仅空库首次播种使用）
+docker compose up -d        # 栈内含 Caddy；若宿主机已有 openresty/1Panel 反代，使用 deploy/docker-compose.vps.yml
 ```
 
-前置要求：Docker + Docker Compose；一个 S3 兼容存储（栈内已带 Garage）；若有外部反代（如 1Panel/openresty），用 VPS 变体并将 443 反代到 `127.0.0.1:8080`。
-
-本机开发（需本地 Postgres）：
+### 本地开发
 
 ```bash
-export DATABASE_URL=postgres://paddock:...@localhost/paddock
-cargo run -p paddock-api
+# 前端（web/ 自带代理将 /api /v1 /qq /tg 转发到 127.0.0.1:8080）
+cd web && bun install && bun run dev
+
+# 后端（需本地 PostgreSQL 17）
+export DATABASE_URL="postgres://paddock:testpw@127.0.0.1:5432/paddock?sslmode=disable"
+export PADDOCK_ADMIN_USER=admin PADDOCK_ADMIN_PASS=devpass
+go run .
+```
+
+### 校验与测试
+
+```bash
+cd web && bun run typecheck && bun run lint && bun run build
+go vet ./...
+TEST_DATABASE_URL="postgres://paddock:testpw@127.0.0.1:55432/paddock_test?sslmode=disable" go test -p 1 -count=1 ./...
 ```
 
 ## 环境变量
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `DATABASE_URL` | ✅ | Postgres 连接串（compose 内由服务名互连） |
-| `BIND_ADDR` | — | 监听地址，默认 `0.0.0.0:8080` |
-| `PADDOCK_ADMIN_USER` / `PADDOCK_ADMIN_PASS` | ✅ | 管理端初始账号（仅播种） |
-| `GARAGE_KEY_ID` / `GARAGE_SECRET` | ✅ | Garage S3 凭据（头像上传用） |
-| `RUST_LOG` | — | tracing 过滤，如 `paddock_api=info,tower_http=warn` |
+| `DATABASE_URL` | ✅ | PostgreSQL 连接串 |
+| `BIND_ADDR` | — | HTTP 监听地址，默认 `0.0.0.0:8080` |
+| `PADDOCK_ADMIN_USER` / `PADDOCK_ADMIN_PASS` | 仅空库 | 仅在 `admins` 表为空时用于首次播种初始管理员 |
+| `JWT_SECRET` | — | 管理员访问令牌签名密钥（留空则自动生成并持久化至 `configs.admin_jwt_secret`） |
+| `GARAGE_ENDPOINT` / `GARAGE_KEY_ID` / `GARAGE_SECRET` | — | Garage S3 头像存储配置 |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | — | Telegram 出口代理（`NO_PROXY` 须排除 `garage`/`postgres`/内网网段/`aliyuncs.com`） |
 
 ## 部署与发版
 
-线上部署（VPS，1.8G 内存，**禁止在 VPS 上 cargo build**）：本地构建镜像 → 导出 → 传输 → 载入。
+线上 VPS 资源有限，采用本地多阶段构建镜像 → 导出压缩传输 → VPS 载入：
 
 ```bash
-# 1. 版本号改 Cargo.toml workspace.package.version → git tag vX.Y.Z
-# 2. 本地构建（tag 与 Cargo.toml 版本一致）
-docker build -t paddock-api:1.0.0 .
-# 3. 导出传输（zstd 压缩省流量）
-docker save paddock-api:1.0.0 | zstd > paddock.tar.zst
-scp paddock.tar.zst user@vps:~/
-# 4. VPS 载入
-ssh user@vps 'docker load < ~/paddock.tar.zst'
-# 5. 改 .env 里的镜像 tag —— **不要改 compose 文件**
-ssh user@vps "sed -i 's|^PADDOCK_IMAGE=.*|PADDOCK_IMAGE=paddock-api:1.0.0|' ~/paddock/.env"
-# 6. 重启
-ssh user@vps 'cd ~/paddock && docker compose -f docker-compose.vps.yml up -d app'
-# 7. 验证
-curl https://paddock.example.com/v1/leaderboard/points?limit=1
+# 1. 本地多阶段构建（先 build 前端 dist，再编静态 Go 二进制）
+DOCKER_BUILDKIT=1 docker build -t paddock-api:2.0.0 -f Dockerfile .
+
+# 2. 导出并传输到 VPS
+docker save paddock-api:2.0.0 | gzip > /tmp/paddock-api-2.0.0.tar.gz
+scp /tmp/paddock-api-2.0.0.tar.gz user@vps:~/
+ssh user@vps 'sudo docker load < ~/paddock-api-2.0.0.tar.gz && rm -f ~/paddock-api-2.0.0.tar.gz'
+
+# 3. 备份 Postgres 后仅更新 ~/paddock/.env 的 PADDOCK_IMAGE，再重启 app（不要修改 docker-compose.vps.yml）
+ssh user@vps "sed -i 's|^PADDOCK_IMAGE=.*|PADDOCK_IMAGE=paddock-api:2.0.0|' ~/paddock/.env && cd ~/paddock && sudo docker compose -f docker-compose.vps.yml up -d app"
 ```
 
-> ⚠️ **镜像 tag 只写在 `~/paddock/.env` 的 `PADDOCK_IMAGE`，compose 文件里是
-> `${PADDOCK_IMAGE:-...}` 变量引用。** 部署时**永远不要**用 `sed` 改
-> `docker-compose.vps.yml` —— 2026-10-18 与 2026-10-19 两次「仓库版与 VPS 版
-> 不一致」的事故都是这么来的（改完从不回写仓库）。变量化之后这条路径不再存在。
+> ⚠️ **镜像 tag 只写在服务端 `.env` 的 `PADDOCK_IMAGE`**，`deploy/docker-compose.vps.yml` 通过 `${PADDOCK_IMAGE:-...}` 引用，部署时禁止直接修改 `docker-compose.vps.yml`。
 
-版本规则：
-
-- 服务端版本 = `Cargo.toml` 的 `workspace.package.version`，编译期注入二进制，`/v1/health` 可核
-- 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>` 与 `.env` 的 `PADDOCK_IMAGE` 同步
-- 变更记录见 [CHANGELOG.md](CHANGELOG.md)（Keep a Changelog 格式）；早期部署批次（服务端 v1~v39）与 1.0.0 的关系见 CHANGELOG「版本约定」
-
-## 运维速记（详见 PADDOCK_PLAN.md）
-
-- **防伪**：全放行（登录态为唯一门槛，管理端事后删），laps 全量留档供审计
-- **身份绑定**：QQ `member_openid`（官方 bot 拿不到 QQ 号）；车手 ID = `reg_seq` 建号时分配最小未占用正整数
-- **bot 鉴权要点**：`Authorization: QQBot {token}`（非 Bearer）；被动回复用事件 `d.id`；发送者身份在 `d.author.member_openid`（群）/ `user_openid`（单聊）；群全量消息需**手机 QQ 群内**开启「获取群内全部消息」
-- **迁移注意**：`sqlx::migrate!` 编译期嵌入——改/增迁移文件后必须 `touch src/main.rs` 触发重编译，否则旧二进制跑旧迁移
-- **管理端模板**：页内 JS 公共脚本块必须位于 `<main>` 之前；模板 JS 改动用 jsdom 验证渲染产物
-- **规则防覆盖**：`load_rules` key 存在即用户数据永不回落预设；`save_rules` 覆盖审计记改前后 diff
+版本规则：版本号以 `VERSION` 与 `constant/paddock.go`（`-ldflags` 注入）为单一事实源，可通过 `GET /v1/health` 与 `GET /api/status` 核验。变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 

@@ -1,0 +1,29 @@
+# CLAUDE.md — Ala Mobile Paddock (2.0.0+)
+
+## Cross-session handoff
+
+- On session start: read [HANDOFF.md](HANDOFF.md) fully, then summarize the previous session's goal, current state, and next step before proceeding.
+
+## 技术栈与日常命令
+
+- **技术栈**：Go `1.26`（Gin + pgx/v5 + Argon2id + JWT/Refresh 会话）+ React `19` + TypeScript + Rsbuild + Tailwind CSS `4`（参照 `new-api` 架构重构），静态构建产物与迁移 SQL 编译期嵌入单二进制（`embeds.go`）。
+- **版本单一事实源**：`VERSION` 与 `constant/paddock.go`（`constant.Version`），`GET /v1/health` 与 `/api/status` 返回之；改版本须事先获用户确认。
+- **前端校验与构建**：
+  ```bash
+  cd web && bun run typecheck && bun run lint && bun run build
+  ```
+- **后端静态检查与真库集成测试**（须指向本地/临时测试库，`controller/integration_sql_test.go` 拒绝非本地 host）：
+  ```bash
+  go vet ./...
+  TEST_DATABASE_URL="postgres://paddock:testpw@127.0.0.1:55432/paddock_test?sslmode=disable" go test -p 1 -count=1 ./...
+  ```
+- **镜像构建**：`DOCKER_BUILDKIT=1 docker build -t paddock-api:<ver> -f Dockerfile .`
+
+## 仓库核心不变量（改前必读）
+
+- **静态预压缩防二次 gzip**：`router/main.go` 中 `gzip.Gzip(...)` 必须放在 `r.NoRoute` 链内并以 `!serveFS.Exists("/", c.Request.URL.Path)` 为守卫（对齐 NewAPI `web-router.go`）。禁止用全局 `r.Use(gzip.Gzip(...))` 包裹 `ServeFrontendFiles`，否则预压缩静态资源会被二次压缩导致浏览器 `ERR_CONTENT_DECODING_FAILED`。
+- **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，禁止改动已应用编号，新迁移只可追加 `0015+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
+- **单一事实源**：
+  - 排行榜积分 CTE、加成公式与辅助中文展示在 `model/score.go`；
+  - QQ / Telegram Bot 共享规则引擎与内置动作元数据（`action_metas`）在 `service/bot_core.go`，`configs.bot_message_rules` 只要键存在即视作用户数据、永不回落预设。
+- **部署与安全红线**：线上切换镜像只修改服务端 `.env` 的 `PADDOCK_IMAGE`，保持 `deploy/docker-compose.vps.yml` 与线上逐字一致；严禁向 git 提交任何生产 IP、密码、密钥或 `.env`。
