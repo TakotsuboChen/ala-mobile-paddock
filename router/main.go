@@ -1,0 +1,176 @@
+package router
+
+import (
+	"embed"
+	"io"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	"github.com/TakotsuboChen/ala-mobile-paddock/controller"
+	"github.com/TakotsuboChen/ala-mobile-paddock/middleware"
+	"github.com/TakotsuboChen/ala-mobile-paddock/service"
+	"github.com/gin-contrib/gzip"
+	"github.com/gin-contrib/static"
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type embedFileSystem struct {
+	http.FileSystem
+}
+
+func (e embedFileSystem) Exists(_ string, path string) bool {
+	if path == "" || path == "/" {
+		return false
+	}
+	clean := strings.TrimPrefix(path, "/")
+	f, err := e.Open(clean)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return !info.IsDir()
+}
+
+// SetupRouter initializes Gin with Paddock mobile routes, bot webhooks, admin APIs, and NewAPI SPA static server.
+func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed.FS, webDistSubdir string) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(middleware.RequestLogger())
+
+	// Mobile APIs (/v1/*)
+	v1 := r.Group("/v1")
+	{
+		v1.GET("/health", controller.MobileHealth())
+		v1.POST("/auth/register-request", controller.MobileRegisterRequest(pool))
+		v1.POST("/auth/login", controller.MobileLogin(pool))
+		v1.POST("/auth/reset-by-code", controller.MobileResetByCode(pool))
+
+		v1.GET("/avatar/:user_id", controller.MobileAvatarGet(pool, garage))
+		v1.GET("/leaderboard/points", controller.MobilePointsLeaderboard(pool))
+		v1.GET("/leaderboard/track/:gp_index", controller.MobileTrackLeaderboard(pool))
+		v1.GET("/driver/:user_id", controller.MobileDriverDetail(pool))
+
+		authed := v1.Group("", middleware.MobileBearerAuth(pool))
+		{
+			authed.GET("/me", controller.MobileMe(pool))
+			authed.GET("/me/avatar", controller.MobileMeAvatarGet(pool))
+			authed.POST("/me/avatar", controller.MobileMeAvatarUpload(pool, garage))
+			authed.GET("/me/account", controller.MobileAccountGet(pool))
+			authed.PUT("/me/username", controller.MobileUsernameUpdate(pool))
+			authed.POST("/me/hide-missing", controller.MobileHideMissing(pool))
+			authed.POST("/laps", controller.MobileLapsPost(pool))
+		}
+	}
+
+	// Bot Webhooks (/qq/*, /tg/*)
+	r.GET("/qq/", controller.BotPing())
+	r.GET("/qq", controller.BotPing())
+	r.POST("/qq/webhook", controller.QQWebhook(pool))
+	r.GET("/tg/", controller.BotPing())
+	r.GET("/tg", controller.BotPing())
+	r.POST("/tg/webhook", controller.TelegramWebhook(pool))
+
+	// NewAPI-style Console APIs (/api/*)
+	api := r.Group("/api")
+	{
+		api.GET("/status", controller.ApiStatus(pool))
+		api.GET("/public/logo", controller.ApiPublicLogo(pool))
+		api.GET("/public/overview", controller.ApiPublicOverview(pool))
+
+		api.POST("/user/login", controller.ApiAdminLogin(pool))
+		api.POST("/user/auth/refresh", controller.ApiAdminRefresh(pool))
+		api.POST("/user/auth/logout", controller.ApiAdminLogout(pool))
+
+		admin := api.Group("", middleware.AdminAuth(pool))
+		{
+			admin.GET("/user/self", controller.ApiAdminSelfGet())
+			admin.PUT("/user/self", controller.ApiAdminSelfUpdate(pool))
+			admin.GET("/user/sessions", controller.ApiAdminSessionsList(pool))
+			admin.DELETE("/user/sessions/:sid", controller.ApiAdminSessionRevoke(pool))
+			admin.POST("/user/sessions/revoke-others", controller.ApiAdminSessionsRevokeOthers(pool))
+
+			admin.GET("/dashboard/overview", controller.ApiDashboardOverview(pool))
+			admin.GET("/system/info", controller.ApiSystemInfo(pool, garage))
+
+			paddock := admin.Group("/paddock")
+			{
+				paddock.GET("/users", controller.ApiAdminUsersList(pool))
+				paddock.PUT("/users/:id/username", controller.ApiAdminUserRename(pool))
+				paddock.POST("/users/:id/reset-password", controller.ApiAdminUserResetPassword(pool))
+				paddock.POST("/users/:id/reset-code", controller.ApiAdminUserGenerateResetCode(pool))
+				paddock.DELETE("/users/:id", controller.ApiAdminUserDelete(pool))
+
+				paddock.GET("/laps", controller.ApiAdminLapsList(pool))
+				paddock.POST("/laps", controller.ApiAdminLapCreate(pool))
+				paddock.PUT("/laps/:id", controller.ApiAdminLapUpdate(pool))
+				paddock.DELETE("/laps/:id", controller.ApiAdminLapDelete(pool))
+
+				paddock.GET("/logs", controller.ApiAdminLogsList(pool))
+				paddock.GET("/logs/runtime", controller.ApiAdminRuntimeLogs())
+
+				paddock.GET("/settings/site", controller.ApiAdminSettingsSiteGet(pool))
+				paddock.PUT("/settings/site", controller.ApiAdminSettingsSiteUpdate(pool))
+
+				paddock.GET("/settings/qq", controller.ApiAdminSettingsQQGet(pool))
+				paddock.PUT("/settings/qq", controller.ApiAdminSettingsQQUpdate(pool))
+
+				paddock.GET("/settings/telegram", controller.ApiAdminSettingsTGGet(pool))
+				paddock.PUT("/settings/telegram", controller.ApiAdminSettingsTGUpdate(pool))
+				paddock.POST("/settings/telegram/check", controller.ApiAdminSettingsTGCheck(pool))
+				paddock.POST("/settings/telegram/set-webhook", controller.ApiAdminSettingsTGSetWebhook(pool))
+				paddock.POST("/settings/telegram/backfill", controller.ApiAdminSettingsTGBackfill(pool))
+
+				paddock.GET("/settings/rules", controller.ApiAdminSettingsRulesGet(pool))
+				paddock.PUT("/settings/rules", controller.ApiAdminSettingsRulesUpdate(pool))
+
+				paddock.GET("/settings/oss", controller.ApiAdminSettingsOSSGet(pool))
+				paddock.PUT("/settings/oss", controller.ApiAdminSettingsOSSUpdate(pool))
+				paddock.POST("/oss/test", controller.ApiAdminOSSTest(pool))
+				paddock.POST("/oss/migrate", controller.ApiAdminOSSMigrateStart(pool, garage))
+				paddock.GET("/oss/migrate/status", controller.ApiAdminOSSMigrateStatus(pool))
+			}
+		}
+	}
+
+	// Embedded React SPA serving + static assets + JSON 404 boundaries (NewAPI pattern).
+	subFS, err := fs.Sub(buildFS, webDistSubdir)
+	if err == nil {
+		indexBytes, readErr := fs.ReadFile(subFS, "index.html")
+		serveFS := embedFileSystem{FileSystem: http.FS(subFS)}
+		compress := gzip.Gzip(gzip.DefaultCompression)
+		var _ static.ServeFileSystem = serveFS
+
+		r.NoRoute(
+			func(c *gin.Context) {
+				// ServeFrontendFiles sends embedded build files already pre-compressed.
+				if !serveFS.Exists("/", c.Request.URL.Path) {
+					compress(c)
+				}
+			},
+			middleware.ServeFrontendFiles(serveFS),
+			func(c *gin.Context) {
+				p := c.Request.URL.Path
+				if strings.HasPrefix(p, "/v1") || strings.HasPrefix(p, "/api") || strings.HasPrefix(p, "/assets") || strings.HasPrefix(p, "/static") {
+					c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+					return
+				}
+				if readErr != nil || len(indexBytes) == 0 {
+					c.String(http.StatusNotFound, "frontend not built")
+					return
+				}
+				c.Header("Cache-Control", "no-cache")
+				c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+			},
+		)
+	} else {
+		io.Discard.Write(nil)
+	}
+
+	return r
+}

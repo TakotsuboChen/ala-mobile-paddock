@@ -1,3 +1,8 @@
-/target
 .env
+.env.*
+!.env.example
 *.log
+/paddock-api
+web/node_modules
+web/dist
+web/.rsbuild

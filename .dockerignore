@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+*.log
+.handoffs
+docs
+web/node_modules
+web/dist
+web/.rsbuild
