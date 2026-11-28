@@ -46,7 +46,7 @@ func ApiDashboardOverview(pool *pgxpool.Pool) gin.HandlerFunc {
 		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&totalUsers)
 		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM laps`).Scan(&totalLaps)
 		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM best_laps`).Scan(&totalBestLaps)
-		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM best_laps WHERE tc_off AND abs_off`).Scan(&zeroAssistBest)
+		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM best_laps WHERE pedal_linear AND tc_off AND abs_off`).Scan(&zeroAssistBest)
 		_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM laps WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai')`).Scan(&todayLaps)
 		_ = pool.QueryRow(ctx, `SELECT COUNT(DISTINCT user_id) FROM laps WHERE created_at >= now() - interval '7 days'`).Scan(&activeDrivers7d)
 		_ = pool.QueryRow(ctx, `SELECT MAX(version_code) FROM best_laps`).Scan(&latestVer)

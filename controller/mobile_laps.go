@@ -407,10 +407,10 @@ func MobileTrackLeaderboard(pool *pgxpool.Pool) gin.HandlerFunc {
 					b.user_id,
 					b.lap_ms,
 					b.updated_at,
-					(b.tc_off AND b.abs_off) AS gold
+					(b.pedal_linear AND b.tc_off AND b.abs_off) AS gold
 				FROM best_laps b
 				WHERE b.gp_index = $1 AND ($2::int IS NULL OR b.version_code = $2::int)
-				ORDER BY b.user_id, b.lap_ms ASC, (b.tc_off AND b.abs_off) DESC, b.updated_at ASC
+				ORDER BY b.user_id, b.lap_ms ASC, (b.pedal_linear AND b.tc_off AND b.abs_off) DESC, b.updated_at ASC
 			),
 			ranked AS (
 				SELECT
@@ -565,22 +565,23 @@ func MobileDriverDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				)
 				SELECT points, rk FROM ranked_users WHERE user_id = $2
 			`, latestVer, uid).Scan(&verPoints, &verRank)
-
-			_ = pool.QueryRow(ctx, `
-				WITH rec_agg AS (
-					SELECT r.user_id, COUNT(*)::bigint AS cnt
-					FROM records r
-					WHERE r.kind = 'version' AND r.version_code = $1 AND r.user_id IS NOT NULL
-					GROUP BY r.user_id
-				),
-				rec_ranked AS (
-					SELECT ra.user_id, ra.cnt,
-					       ROW_NUMBER() OVER (ORDER BY ra.cnt DESC, u.reg_seq ASC) AS rk
-					FROM rec_agg ra JOIN users u ON u.id = ra.user_id
-				)
-				SELECT cnt, rk FROM rec_ranked WHERE user_id = $2
-			`, *latestVer, uid).Scan(&recCount, &recRank)
 		}
+
+		// Total version records held across ALL versions (version x track combinations).
+		_ = pool.QueryRow(ctx, `
+			WITH rec_agg AS (
+				SELECT r.user_id, COUNT(*)::bigint AS cnt
+				FROM records r
+				WHERE r.kind = 'version' AND r.user_id IS NOT NULL
+				GROUP BY r.user_id
+			),
+			rec_ranked AS (
+				SELECT ra.user_id, ra.cnt,
+				       ROW_NUMBER() OVER (ORDER BY ra.cnt DESC, u.reg_seq ASC) AS rk
+				FROM rec_agg ra JOIN users u ON u.id = ra.user_id
+			)
+			SELECT cnt, rk FROM rec_ranked WHERE user_id = $1
+		`, uid).Scan(&recCount, &recRank)
 
 		// Filters for entries list
 		gpFilter := parseOptionalInt16(c.Query("gp_index"))
@@ -605,7 +606,7 @@ func MobileDriverDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			WHERE l.user_id = $1
 			  AND ($2::smallint IS NULL OR l.gp_index = $2::smallint)
 			  AND ($3::int IS NULL OR l.version_code = $3::int)
-			  AND ($4::boolean = FALSE OR (l.tc_mode = 'custom' AND l.tc_strength = 'off' AND l.abs_mode = 'custom' AND l.abs_strength = 'off'))
+			  AND ($4::boolean = FALSE OR (l.pedal_mode IN ('single', 'dual') AND l.tc_mode = 'custom' AND l.tc_strength = 'off' AND l.abs_mode = 'custom' AND l.abs_strength = 'off'))
 			  AND ($5::boolean = FALSE OR (b.lap_ms = l.lap_ms AND NOT %s))
 		`, model.AutoHiddenSQLExpr)
 
@@ -621,7 +622,7 @@ func MobileDriverDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				COALESCE((b.lap_ms IS NOT NULL AND l.lap_ms = b.lap_ms AND NOT %s), FALSE) AS personal_best,
 				%s AS hidden,
 				l.pedal_mode, l.tc_mode, l.tc_strength, l.abs_mode, l.abs_strength,
-				COALESCE((l.tc_mode = 'custom' AND l.tc_strength = 'off' AND l.abs_mode = 'custom' AND l.abs_strength = 'off'), FALSE) AS zero_assist,
+				COALESCE((l.pedal_mode IN ('single', 'dual') AND l.tc_mode = 'custom' AND l.tc_strength = 'off' AND l.abs_mode = 'custom' AND l.abs_strength = 'off'), FALSE) AS zero_assist,
 				l.created_at,
 				l.car_id, l.car_era,
 				l.setup_front_wing_aero, l.setup_rear_wing_aero,

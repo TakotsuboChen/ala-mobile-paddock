@@ -479,6 +479,126 @@ func TestFullMobileBotAdminPostgresE2E(t *testing.T) {
 	if ovCheck.Code != 200 || !strings.Contains(ovCheck.Body.String(), `"total_tracks":20`) {
 		t.Fatalf("expected total_tracks=20 in /api/public/overview, got %d %s", ovCheck.Code, ovCheck.Body.String())
 	}
+
+	// Regression checks (2026-11-29):
+	// (a) FormatPedalLabel("single") == "单踏板" (not "单线性")
+	// (b) zero_assist / gold requires pedal_linear AND tc_off AND abs_off (pedal_mode="off" must NOT get gold)
+	// (c) /v1/driver record_count & record_rank aggregate ALL versions, not just latest version
+	singleLap := doJSON(t, r, "POST", "/v1/laps", token, map[string]any{
+		"gp_index":     17,
+		"version_code": 200151,
+		"lap_ms":       88000,
+		"pedal_mode":   "single",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if singleLap.Code != 200 {
+		t.Fatalf("singleLap upload failed: %d %s", singleLap.Code, singleLap.Body.String())
+	}
+	// DriverTwo holds 2 records ONLY in latest 200151 (gp 18, 19); DriverOne holds 2 in 200150 (gp 1, 5) + 2 in 200151 (gp 16, 17) = 4 total.
+	// Also upload gp=18 with pedal_mode="off", tc=off, abs=off to verify zero_assist/gold=false!
+	pwHash2, _ := common.HashPassword("password123")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, username, pass_hash, reg_seq)
+		VALUES ('01940000-0000-7000-8000-000000000002', 'DriverTwo', $1, nextval('user_reg_seq'))
+	`, pwHash2); err != nil {
+		t.Fatal(err)
+	}
+	login2 := doJSON(t, r, "POST", "/v1/auth/login", "", map[string]string{
+		"username": "DriverTwo",
+		"password": "password123",
+	})
+	if login2.Code != 200 {
+		t.Fatalf("login2 failed: %d %s", login2.Code, login2.Body.String())
+	}
+	var login2Data map[string]any
+	_ = json.Unmarshal(login2.Body.Bytes(), &login2Data)
+	token2 := login2Data["token"].(string)
+	uid2 := login2Data["user_id"].(string)
+	// DriverTwo takes records on gp=18 (pedal_mode="off", tc/abs off) and gp=19 in 200151
+	for _, gpIdx := range []int{18, 19} {
+		rec := doJSON(t, r, "POST", "/v1/laps", token2, map[string]any{
+			"gp_index":     gpIdx,
+			"version_code": 200151,
+			"lap_ms":       87000,
+			"pedal_mode":   "off",
+			"tc_mode":      "custom",
+			"tc_strength":  "off",
+			"abs_mode":     "custom",
+			"abs_strength": "off",
+		})
+		if rec.Code != 200 {
+			t.Fatalf("driver2 lap gp=%d failed: %d %s", gpIdx, rec.Code, rec.Body.String())
+		}
+	}
+	// If DriverTwo holds 3 in 200151 (gp 18, 19, 0) while DriverOne has 2 in 200150 + 2 in 200151 = 4 across all versions,
+	// checking DriverOne (4 total, 2 in latest) vs DriverTwo (3 total, 3 in latest) decisively distinguishes all-versions vs latest-only!
+	recD2Gp0 := doJSON(t, r, "POST", "/v1/laps", token2, map[string]any{
+		"gp_index":     0,
+		"version_code": 200151,
+		"lap_ms":       86000,
+		"pedal_mode":   "off",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if recD2Gp0.Code != 200 {
+		t.Fatalf("driver2 lap gp=0 failed: %d %s", recD2Gp0.Code, recD2Gp0.Body.String())
+	}
+	// Check single pedal label & zero_assist=true on DriverOne gp=17
+	d1Check := doJSON(t, r, "GET", "/v1/driver/"+uid+"?gp_index=17", "", nil)
+	if d1Check.Code != 200 || !strings.Contains(d1Check.Body.String(), `"pedal":"单踏板"`) || !strings.Contains(d1Check.Body.String(), `"zero_assist":true`) {
+		t.Fatalf("expected 单踏板 + zero_assist=true on gp=17, got %d %s", d1Check.Code, d1Check.Body.String())
+	}
+	if strings.Contains(d1Check.Body.String(), "单线性") {
+		t.Fatalf("unexpected legacy label 单线性 in driver response: %s", d1Check.Body.String())
+	}
+	// Check DriverOne all-versions record_count=4, record_rank=1 (even though latest 200151 only has 2 vs DriverTwo's 3)
+	var d1Parsed struct {
+		Profile struct {
+			RecordCount int64  `json:"record_count"`
+			RecordRank  *int64 `json:"record_rank"`
+		} `json:"profile"`
+	}
+	_ = json.Unmarshal(d1Check.Body.Bytes(), &d1Parsed)
+	if d1Parsed.Profile.RecordCount != 4 || d1Parsed.Profile.RecordRank == nil || *d1Parsed.Profile.RecordRank != 1 {
+		t.Fatalf("expected DriverOne all-versions record_count=4 record_rank=1, got count=%d rank=%v", d1Parsed.Profile.RecordCount, d1Parsed.Profile.RecordRank)
+	}
+	// Check DriverTwo: record_count=3, record_rank=2, pedal="原生按键", zero_assist=false, gold=false
+	d2Check := doJSON(t, r, "GET", "/v1/driver/"+uid2+"?gp_index=18", "", nil)
+	var d2Parsed struct {
+		Profile struct {
+			Gold        bool   `json:"gold"`
+			RecordCount int64  `json:"record_count"`
+			RecordRank  *int64 `json:"record_rank"`
+		} `json:"profile"`
+		Entries []struct {
+			Pedal      string `json:"pedal"`
+			ZeroAssist bool   `json:"zero_assist"`
+		} `json:"entries"`
+	}
+	_ = json.Unmarshal(d2Check.Body.Bytes(), &d2Parsed)
+	if d2Parsed.Profile.RecordCount != 3 || d2Parsed.Profile.RecordRank == nil || *d2Parsed.Profile.RecordRank != 2 || d2Parsed.Profile.Gold {
+		t.Fatalf("unexpected DriverTwo profile: %+v", d2Parsed.Profile)
+	}
+	if len(d2Parsed.Entries) != 1 || d2Parsed.Entries[0].Pedal != "原生按键" || d2Parsed.Entries[0].ZeroAssist {
+		t.Fatalf("expected 原生按键 & zero_assist=false for pedal=off, got %+v", d2Parsed.Entries)
+	}
+	d2ZeroOnly := doJSON(t, r, "GET", "/v1/driver/"+uid2+"?assist=zero", "", nil)
+	if !strings.Contains(d2ZeroOnly.Body.String(), `"total":0`) {
+		t.Fatalf("expected assist=zero filter to exclude pedal_mode=off laps, got %s", d2ZeroOnly.Body.String())
+	}
+	tb18 := doJSON(t, r, "GET", "/v1/leaderboard/track/18?version=200151", "", nil)
+	if !strings.Contains(tb18.Body.String(), `"gold":false`) {
+		t.Fatalf("expected track board gold=false when pedal_mode=off, got %s", tb18.Body.String())
+	}
+	tb17 := doJSON(t, r, "GET", "/v1/leaderboard/track/17?version=200151", "", nil)
+	if !strings.Contains(tb17.Body.String(), `"gold":true`) {
+		t.Fatalf("expected track board gold=true when pedal_mode=single + tc/abs off, got %s", tb17.Body.String())
+	}
 }
 
 func TestLegacySqlxUpgradeAndWebhooks(t *testing.T) {
@@ -715,6 +835,29 @@ func TestAdminLapBroadcastParityPostgres(t *testing.T) {
 	qqMsgs, tgMsgs = drainBoth()
 	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
 		t.Fatalf("expected zero broadcasts on losing tie add, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 2c. Admin manual add breaking record on gp=17 with pedal_mode="off" + tc/abs off -> must NOT use gold template!
+	addOffPedal := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver2ID.String(),
+		"gp_index":     17,
+		"version_code": 200151,
+		"lap_ms":       85000,
+		"pedal_mode":   "off",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if addOffPedal.Code != 200 {
+		t.Fatalf("admin addOffPedal failed: %d %s", addOffPedal.Code, addOffPedal.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast on gp=17 record, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if strings.Contains(qqMsgs[0], "金标认证") || strings.Contains(tgMsgs[0].Text, "金标认证") {
+		t.Fatalf("pedal_mode=off record must NOT broadcast gold template: qq=%q tg=%q", qqMsgs[0], tgMsgs[0].Text)
 	}
 
 	// 3. Admin manual add slower non-record lap (95000ms on 8.0.6) -> silent.

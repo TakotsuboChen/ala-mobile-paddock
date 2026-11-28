@@ -46,8 +46,29 @@ func TestAssistLabelsAndDerived(t *testing.T) {
 		t.Fatalf("expected 'invalid' to be preserved")
 	}
 
+	if lbl := FormatPedalLabel(strPtr("single")); lbl != "单踏板" {
+		t.Fatalf("unexpected single pedal label %q", lbl)
+	}
 	if lbl := FormatPedalLabel(strPtr("dual")); lbl != "双踏板" {
 		t.Fatalf("unexpected pedal label %q", lbl)
+	}
+	if _, _, _, _, zero := (AssistConfig{
+		PedalMode:   strPtr("off"),
+		TCMode:      strPtr("custom"),
+		TCStrength:  strPtr("off"),
+		ABSMode:     strPtr("custom"),
+		ABSStrength: strPtr("off"),
+	}).DerivedBooleans(); zero {
+		t.Fatalf("zeroAssist must require linear pedal (single/dual), got true for 'off'")
+	}
+	if _, _, _, _, zero := (AssistConfig{
+		PedalMode:   strPtr("single"),
+		TCMode:      strPtr("custom"),
+		TCStrength:  strPtr("off"),
+		ABSMode:     strPtr("custom"),
+		ABSStrength: strPtr("off"),
+	}).DerivedBooleans(); !zero {
+		t.Fatalf("expected zeroAssist=true for single pedal + TC off + ABS off")
 	}
 	if lbl := FormatAssistDimLabel(strPtr("default"), strPtr("off")); lbl != "最高" {
 		t.Fatalf("default mode must ignore cached off strength and show '最高', got %q", lbl)

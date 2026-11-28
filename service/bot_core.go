@@ -805,10 +805,10 @@ func buildRecordBroadcastEvent(ctx context.Context, pool *pgxpool.Pool, gpIndex 
 	}
 	actualVer := versionCode
 	var zeroAssist bool
-	var tcMode, tcStrength, absMode, absStrength *string
+	var pedalMode, tcMode, tcStrength, absMode, absStrength *string
 	var winningVer int32
 	if err := pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT l.tc_mode, l.tc_strength, l.abs_mode, l.abs_strength, l.version_code
+		SELECT l.pedal_mode, l.tc_mode, l.tc_strength, l.abs_mode, l.abs_strength, l.version_code
 		FROM laps l
 		JOIN users u ON u.id = l.user_id
 		WHERE l.gp_index = $1
@@ -819,9 +819,10 @@ func buildRecordBroadcastEvent(ctx context.Context, pool *pgxpool.Pool, gpIndex 
 		ORDER BY l.created_at ASC, l.id ASC
 		LIMIT 1
 	`, model.AutoHiddenSQLExpr), gpIndex, verFilter, winner.UserID, winner.LapMs).Scan(
-		&tcMode, &tcStrength, &absMode, &absStrength, &winningVer,
+		&pedalMode, &tcMode, &tcStrength, &absMode, &absStrength, &winningVer,
 	); err == nil {
 		_, _, _, _, zeroAssist = (model.AssistConfig{
+			PedalMode:   pedalMode,
 			TCMode:      tcMode,
 			TCStrength:  tcStrength,
 			ABSMode:     absMode,

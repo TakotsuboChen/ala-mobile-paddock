@@ -93,7 +93,7 @@ function parseLapInput(raw: string): number | null {
 const PEDAL_OPTIONS = [
   { value: '__null__', label: '缺失 (null)' },
   { value: 'off', label: '原生按键 (off)' },
-  { value: 'single', label: '单线性 (single)' },
+  { value: 'single', label: '单踏板 (single)' },
   { value: 'dual', label: '双踏板 (dual)' },
   { value: 'invalid', label: '无效 (invalid)' },
 ]

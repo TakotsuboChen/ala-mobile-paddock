@@ -56,7 +56,7 @@ func (a AssistConfig) DerivedBooleans() (pedalLinear, tcOff, absOff, absLow, zer
 			absLow = true
 		}
 	}
-	zeroAssist = tcOff && absOff
+	zeroAssist = pedalLinear && tcOff && absOff
 	return
 }
 
@@ -69,7 +69,7 @@ func FormatPedalLabel(v *string) string {
 	case "off":
 		return "原生按键"
 	case "single":
-		return "单线性"
+		return "单踏板"
 	case "dual":
 		return "双踏板"
 	case "invalid":
@@ -243,7 +243,7 @@ const (
 					CASE WHEN tc_off THEN 10 ELSE 0 END +
 					CASE WHEN abs_off THEN 30 WHEN abs_low THEN 10 ELSE 0 END
 				)::bigint AS bonus_pct,
-				(tc_off AND abs_off) AS is_zero_assist
+				(pedal_linear AND tc_off AND abs_off) AS is_zero_assist
 			FROM ranked
 		),
 		scored AS (
