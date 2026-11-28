@@ -8,6 +8,14 @@
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
+## [Unreleased] - 2026-11-29（随 2.0.0 上线补丁，保持版本号 2.0.0）
+
+### Added
+- **Ala Mobile 8.1.0（`200151`）与 20 条官方赛道支持**（`constant/paddock.go`、`web/src/features/{home,dashboard,laps}/`）：新增 `16–19` 四条赛道（滨海湾市街赛道、阿尔伯特公园赛道（新）、加泰罗尼亚赛道（新）、迈阿密国际赛道）并重命名旧版 `0`/`4` 赛道展示名，管理端补录版本默认切为 `200151`。
+
+### Fixed
+- **恢复管理端成绩增改删的破纪录播报**（`service/bot_core.go`、`controller/admin_paddock.go`）：补齐 `POST /api/paddock/laps`、`PUT /api/paddock/laps/:id`、`DELETE /api/paddock/laps/:id` 的 `BroadcastLapChange` / `BroadcastLapChangeIfChanged` 触发链路（与 2.0.0 前 Rust 行为一致），并新增真实 PostgreSQL 集成测试 `TestAdminLapBroadcastParityPostgres` 覆盖 QQ / Telegram 双端出站。
+
 ## [2.0.0] - 2026-11-27
 
 全栈重构版：参照 NewAPI 架构将 Paddock 服务端与管理控制台重写为 **Go 1.26 + React 19 + TypeScript + Rsbuild + Tailwind CSS 4**，在保持移动端 `/v1/*` 契约、Bot Webhook 与既有 PostgreSQL 数据 100% 兼容的前提下实现零感升级。
