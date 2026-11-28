@@ -24,7 +24,7 @@
 - **静态预压缩防二次 gzip**：`router/main.go` 中 `gzip.Gzip(...)` 必须放在 `r.NoRoute` 链内并以 `!serveFS.Exists("/", c.Request.URL.Path)` 为守卫（对齐 NewAPI `web-router.go`）。禁止用全局 `r.Use(gzip.Gzip(...))` 包裹 `ServeFrontendFiles`，否则预压缩静态资源会被二次压缩导致浏览器 `ERR_CONTENT_DECODING_FAILED`。
 - **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，禁止改动已应用编号，新迁移只可追加 `0015+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
 - **单一事实源与迁移行为一致性**：
-  - 排行榜积分 CTE、加成公式与辅助中文展示在 `model/score.go`；
+  - 排行榜积分 CTE、加成公式、辅助中文展示（`"single"`=`"单踏板"`）与零辅助三要素判据（`pedal_linear && tc_off && abs_off`）均收口于 `model/score.go`；`/v1/driver` 的 `record_count` / `record_rank` 必须统计全版本 `records(kind='version')` 组合数，不可按 `latestVer` 过滤。
   - QQ / Telegram Bot 共享规则引擎与内置动作元数据（`action_metas`）在 `service/bot_core.go`，`configs.bot_message_rules` 只要键存在即视作用户数据、永不回落预设。
   - **破纪录主动播报四挂点不得遗漏**：`MobileLapsPost`（模块上传）与 `ApiAdminLapCreate` / `ApiAdminLapUpdate` / `ApiAdminLapDelete`（管理端新增/编辑/删除）必须一致触发 `service.BroadcastRecordAsync`（管理端走 `BroadcastLapChange` / `BroadcastLapChangeIfChanged`，保持与重构前 Rust 一致的 `alltime > version` 优先与删除递补语义），任何重构或接口改动须保留全部触发挂点并通过 `TestAdminLapBroadcastParityPostgres` 验证。
 - **部署与安全红线**：线上切换镜像只修改服务端 `.env` 的 `PADDOCK_IMAGE`，保持 `deploy/docker-compose.vps.yml` 与线上逐字一致；严禁向 git 提交任何生产 IP、密码、密钥或 `.env`。

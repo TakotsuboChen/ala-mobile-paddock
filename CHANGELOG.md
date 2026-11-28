@@ -14,6 +14,9 @@
 - **Ala Mobile 8.1.0（`200151`）与 20 条官方赛道支持**（`constant/paddock.go`、`web/src/features/{home,dashboard,laps}/`）：新增 `16–19` 四条赛道（滨海湾市街赛道、阿尔伯特公园赛道（新）、加泰罗尼亚赛道（新）、迈阿密国际赛道）并重命名旧版 `0`/`4` 赛道展示名，管理端补录版本默认切为 `200151`。
 
 ### Fixed
+- **统一「单踏板」展示名**（`model/score.go`、`web/src/features/laps/index.tsx`）：将管理端与 API 中 `"single"` 的中文展示名从「单线性」修正为「单踏板」。
+- **零辅助 / 金标判据同步加入线性踏板条件**（`model/score.go`、`controller/mobile_laps.go`、`controller/admin_paddock.go`、`service/bot_core.go`）：`DerivedBooleans`、`ScoredBestLapsCTE`、赛道榜、`assist=zero` 筛选、仪表盘统计与破纪录金标播报均对齐为 `pedal_linear && tc_off && abs_off`（与模块端《围场指南》v5 一致）。
+- **修复车手主页全服最快圈数量与排名仅算当前版本的回归**（`controller/mobile_laps.go`）：`record_count` 与 `record_rank` 移出 `latestVer` 分支并取消 `version_code` 过滤，回归为全版本 `records(kind='version')` 累加统计。
 - **恢复管理端成绩增改删的破纪录播报**（`service/bot_core.go`、`controller/admin_paddock.go`）：补齐 `POST /api/paddock/laps`、`PUT /api/paddock/laps/:id`、`DELETE /api/paddock/laps/:id` 的 `BroadcastLapChange` / `BroadcastLapChangeIfChanged` 触发链路（与 2.0.0 前 Rust 行为一致），并新增真实 PostgreSQL 集成测试 `TestAdminLapBroadcastParityPostgres` 覆盖 QQ / Telegram 双端出站。
 
 ## [2.0.0] - 2026-11-27
