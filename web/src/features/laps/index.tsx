@@ -145,7 +145,7 @@ export function LapsPage() {
   const [addUserSearch, setAddUserSearch] = useState('')
   const [addUserID, setAddUserID] = useState('')
   const [addGP, setAddGP] = useState('0')
-  const [addVersion, setAddVersion] = useState('200150')
+  const [addVersion, setAddVersion] = useState('200151')
   const [addLapStr, setAddLapStr] = useState('')
 
   const { data, isLoading, isFetching, refetch } = useQuery<{
@@ -665,7 +665,7 @@ export function LapsPage() {
             </div>
             <div className='space-y-1.5'>
               <Label>游戏版本</Label>
-              <Select value={addVersion} onValueChange={(v) => setAddVersion(v ?? '200150')}>
+              <Select value={addVersion} onValueChange={(v) => setAddVersion(v ?? '200151')}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {versions.map((ver) => (

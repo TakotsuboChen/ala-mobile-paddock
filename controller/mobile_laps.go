@@ -541,7 +541,7 @@ func MobileDriverDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			SELECT points, rk, best_count, zero_count, gold FROM ranked_users WHERE user_id = $2
 		`, nilVer, uid).Scan(&totalPoints, &totalRank, &bestCount, &zeroCount, &gold)
 
-		// Detect latest version code present in DB dynamically (fallback 200150 if empty).
+		// Detect latest version code present in DB dynamically (nil if empty).
 		var latestVer *int32
 		_ = pool.QueryRow(ctx, `SELECT MAX(version_code) FROM best_laps`).Scan(&latestVer)
 		var verName string

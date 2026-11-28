@@ -31,16 +31,16 @@ const (
 	MaxCarEra = int16(1)
 )
 
-// TrackCount is the number of official Ala Mobile tracks (gp_index 0..15).
-const TrackCount = 16
+// TrackCount is the number of official Ala Mobile tracks (gp_index 0..19).
+const TrackCount = 20
 
-// TrackNames maps gp_index 0..15 to display names (matching PADDOCK_PLAN & mobile app).
+// TrackNames maps gp_index 0..19 to display names (matching PADDOCK_PLAN & mobile app).
 var TrackNames = [TrackCount]string{
-	"🇦🇺 阿尔伯特公园赛道",
+	"🇦🇺 阿尔伯特公园赛道（旧）",
 	"🇨🇳 上海国际赛车场",
 	"🇧🇭 巴林国际赛车场",
 	"🇮🇹 伊莫拉赛道",
-	"🇪🇸 加泰罗尼亚赛道",
+	"🇪🇸 加泰罗尼亚赛道（旧）",
 	"🇲🇨 摩纳哥赛道",
 	"🇨🇦 吉尔·维伦纽夫赛道",
 	"🇦🇹 红牛环赛道",
@@ -52,6 +52,10 @@ var TrackNames = [TrackCount]string{
 	"🇯🇵 铃鹿赛道",
 	"🇧🇷 英特拉格斯赛道",
 	"🇦🇪 迪拜赛车场",
+	"🇸🇬 滨海湾市街赛道",
+	"🇦🇺 阿尔伯特公园赛道（新）",
+	"🇪🇸 加泰罗尼亚赛道（新）",
+	"🇺🇸 迈阿密国际赛道",
 }
 
 // TrackName returns the localized display name for gp_index, or a fallback string.
@@ -69,6 +73,7 @@ type GameVersionInfo struct {
 }
 
 var KnownVersions = []GameVersionInfo{
+	{Code: 200151, Name: "8.1.0"},
 	{Code: 200150, Name: "8.0.6"},
 	{Code: 200146, Name: "8.0.4"},
 }
@@ -76,6 +81,8 @@ var KnownVersions = []GameVersionInfo{
 // VersionDisplay formats a numeric game version code into a user-friendly string.
 func VersionDisplay(code int32) string {
 	switch code {
+	case 200151:
+		return "8.1.0"
 	case 200150:
 		return "8.0.6"
 	case 200146:

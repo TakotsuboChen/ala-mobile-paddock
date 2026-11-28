@@ -61,7 +61,7 @@ export function Home() {
                 {systemName} 围场计时赛与遥测中心
               </h1>
               <p className='text-muted-foreground text-sm leading-relaxed sm:text-base'>
-                为 Ala Mobile Pro 模块提供 16 条官方赛道分版本赛季排行、辅助零加成校准、
+                为 Ala Mobile Pro 模块提供 20 条官方赛道分版本赛季排行、辅助零加成校准、
                 QQ 与 Telegram 双平台播报机器人，以及阿里云 OSS 全球头像加速。
               </p>
               <div className='flex flex-wrap items-center gap-3 pt-2'>
@@ -104,7 +104,7 @@ export function Home() {
                   <div className='text-2xl font-bold tabular-nums'>
                     {isLoading
                       ? '—'
-                      : `${data?.active_tracks ?? 0}/${data?.total_tracks ?? 16}`}
+                      : `${data?.active_tracks ?? 0}/${data?.total_tracks ?? 20}`}
                   </div>
                   <div className='text-muted-foreground text-xs'>活跃赛道</div>
                 </CardContent>

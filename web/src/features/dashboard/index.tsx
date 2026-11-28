@@ -192,7 +192,7 @@ export function DashboardOverview() {
           <div className='grid gap-4 lg:grid-cols-7'>
             <Card className='lg:col-span-5'>
               <CardHeader>
-                <CardTitle className='text-base'>16 条赛道上传分布</CardTitle>
+                <CardTitle className='text-base'>20 条赛道上传分布</CardTitle>
                 <CardDescription>按赛道索引聚合的历史累计上传量</CardDescription>
               </CardHeader>
               <CardContent className='h-72'>
@@ -204,7 +204,11 @@ export function DashboardOverview() {
                       <CartesianGrid strokeDasharray='3 3' className='stroke-border/60' />
                       <XAxis
                         dataKey='track_name'
-                        tickFormatter={(v: string) => v.replace(/^\S+\s*/, '').slice(0, 4)}
+                        tickFormatter={(v: string) => {
+                          const name = v.replace(/^\S+\s*/, '')
+                          const m = name.match(/（(旧|新)）$/)
+                          return m ? `${name.slice(0, 2)}(${m[1]})` : name.slice(0, 4)
+                        }}
                         tick={{ fontSize: 11 }}
                       />
                       <YAxis tick={{ fontSize: 11 }} allowDecimals={false} />
