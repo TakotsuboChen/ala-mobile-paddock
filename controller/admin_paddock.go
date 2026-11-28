@@ -728,6 +728,7 @@ func ApiAdminLapCreate(pool *pgxpool.Pool) gin.HandlerFunc {
 			common.ApiError(c, http.StatusInternalServerError, "保存失败")
 			return
 		}
+		service.BroadcastLapChange(pool, req.GPIndex, req.VersionCode, req.LapMs, uid)
 		common.ApiSuccess(c, gin.H{"lap_id": lapID.String()})
 	}
 }
@@ -761,13 +762,14 @@ func ApiAdminLapUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
+		var lapUID uuid.UUID
 		var gp int16
 		var vc, oldMs int32
 		var pm, tcm, tcs, absm, abss *string
 		err = tx.QueryRow(ctx, `
-			SELECT gp_index, version_code, lap_ms, pedal_mode, tc_mode, tc_strength, abs_mode, abs_strength
+			SELECT user_id, gp_index, version_code, lap_ms, pedal_mode, tc_mode, tc_strength, abs_mode, abs_strength
 			FROM laps WHERE id = $1 FOR UPDATE
-		`, lid).Scan(&gp, &vc, &oldMs, &pm, &tcm, &tcs, &absm, &abss)
+		`, lid).Scan(&lapUID, &gp, &vc, &oldMs, &pm, &tcm, &tcs, &absm, &abss)
 		if err != nil {
 			common.ApiError(c, http.StatusNotFound, "成绩不存在")
 			return
@@ -811,6 +813,7 @@ func ApiAdminLapUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			common.ApiError(c, http.StatusInternalServerError, "提交事务失败")
 			return
 		}
+		service.BroadcastLapChange(pool, gp, vc, newMs, lapUID)
 		common.ApiSuccessMessage(c, "成绩已更新并重算榜单", nil)
 	}
 }
@@ -845,6 +848,8 @@ func ApiAdminLapDelete(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
+		beforeRecords := service.SnapshotDimRecordsTx(ctx, tx, gp, vc)
+
 		if err := model.RecalcDimsTx(ctx, tx, []model.Dim{{GPIndex: gp, VersionCode: vc}}); err != nil {
 			common.ApiError(c, http.StatusInternalServerError, "重算榜单失败")
 			return
@@ -857,6 +862,7 @@ func ApiAdminLapDelete(pool *pgxpool.Pool) gin.HandlerFunc {
 			common.ApiError(c, http.StatusInternalServerError, "提交事务失败")
 			return
 		}
+		service.BroadcastLapChangeIfChanged(pool, gp, vc, beforeRecords)
 		common.ApiSuccessMessage(c, "成绩已删除并重算榜单", nil)
 	}
 }

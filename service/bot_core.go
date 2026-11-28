@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
@@ -671,9 +673,226 @@ type RecordBroadcastEvent struct {
 	TelegramUsername *string
 }
 
+var broadcastWG sync.WaitGroup
+
+// WaitBroadcasts blocks until all in-flight asynchronous broadcast goroutines finish.
+func WaitBroadcasts() {
+	broadcastWG.Wait()
+}
+
+// DrainBroadcastQueues drains and returns all pending QQ texts and Telegram responses currently in outbound queues.
+func DrainBroadcastQueues() (qqTexts []string, tgResps []*BotResponse) {
+	for {
+		select {
+		case job := <-qqQueue:
+			qqTexts = append(qqTexts, job.content)
+		default:
+			goto drainTG
+		}
+	}
+drainTG:
+	for {
+		select {
+		case job := <-tgQueue:
+			tgResps = append(tgResps, job.resp)
+		default:
+			return qqTexts, tgResps
+		}
+	}
+}
+
+// RecordSnapshot captures the current lap time and holder user ID from a records row.
+type RecordSnapshot struct {
+	LapMs  int32
+	UserID uuid.UUID
+}
+
+// DimRecords holds both tiers of records for a (gp_index, version_code) dimension.
+type DimRecords struct {
+	Alltime *RecordSnapshot
+	Version *RecordSnapshot
+}
+
+type dimQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func queryDimRecords(ctx context.Context, q dimQuerier, gpIndex int16, versionCode int32) DimRecords {
+	var out DimRecords
+	rows, err := q.Query(ctx, `
+		SELECT kind, lap_ms, user_id
+		FROM records
+		WHERE gp_index = $1
+		  AND ((kind = 'alltime' AND version_code = 0) OR (kind = 'version' AND version_code = $2))
+	`, gpIndex, versionCode)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var lapMs int32
+		var uid uuid.UUID
+		if err := rows.Scan(&kind, &lapMs, &uid); err == nil {
+			snap := &RecordSnapshot{LapMs: lapMs, UserID: uid}
+			switch kind {
+			case "alltime":
+				out.Alltime = snap
+			case "version":
+				out.Version = snap
+			}
+		}
+	}
+	return out
+}
+
+// SnapshotDimRecordsTx reads the current alltime and version records within tx prior to recalculation.
+func SnapshotDimRecordsTx(ctx context.Context, tx pgx.Tx, gpIndex int16, versionCode int32) DimRecords {
+	return queryDimRecords(ctx, tx, gpIndex, versionCode)
+}
+
+func sameRecordSnapshot(a, b *RecordSnapshot) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.LapMs == b.LapMs && a.UserID == b.UserID
+}
+
+func recordMatchesLap(snap *RecordSnapshot, targetLapMs int32, targetUserID uuid.UUID) bool {
+	if snap == nil {
+		return false
+	}
+	if targetLapMs > 0 && snap.LapMs != targetLapMs {
+		return false
+	}
+	if targetUserID != uuid.Nil && snap.UserID != targetUserID {
+		return false
+	}
+	return true
+}
+
+func resolveWinningRecord(alltimeMatch, versionMatch bool, cur DimRecords) (evKind string, winner *RecordSnapshot) {
+	// Alltime takes strict precedence over version (matching mobile upload toast & pre-2.0.0 Rust broadcast).
+	if alltimeMatch && cur.Alltime != nil {
+		return "record_alltime", cur.Alltime
+	}
+	if versionMatch && cur.Version != nil {
+		return "record_version", cur.Version
+	}
+	return "", nil
+}
+
+func buildRecordBroadcastEvent(ctx context.Context, pool *pgxpool.Pool, gpIndex int16, versionCode int32, evKind string, winner *RecordSnapshot) (RecordBroadcastEvent, bool) {
+	if winner == nil {
+		return RecordBroadcastEvent{}, false
+	}
+	var username string
+	var regSeq int64
+	var memberOpenID, tgUsername *string
+	var tgID *int64
+	if err := pool.QueryRow(ctx, `
+		SELECT username, reg_seq, member_openid, telegram_id, telegram_username
+		FROM users WHERE id = $1
+	`, winner.UserID).Scan(&username, &regSeq, &memberOpenID, &tgID, &tgUsername); err != nil {
+		return RecordBroadcastEvent{}, false
+	}
+
+	// Alltime rows in records store version_code=0, so resolve gold status across all non-hidden versions for alltime.
+	var verFilter *int32
+	if evKind != "record_alltime" {
+		vc := versionCode
+		verFilter = &vc
+	}
+	actualVer := versionCode
+	var zeroAssist bool
+	var tcMode, tcStrength, absMode, absStrength *string
+	var winningVer int32
+	if err := pool.QueryRow(ctx, fmt.Sprintf(`
+		SELECT l.tc_mode, l.tc_strength, l.abs_mode, l.abs_strength, l.version_code
+		FROM laps l
+		JOIN users u ON u.id = l.user_id
+		WHERE l.gp_index = $1
+		  AND ($2::int IS NULL OR l.version_code = $2::int)
+		  AND l.user_id = $3
+		  AND l.lap_ms = $4
+		  AND NOT %s
+		ORDER BY l.created_at ASC, l.id ASC
+		LIMIT 1
+	`, model.AutoHiddenSQLExpr), gpIndex, verFilter, winner.UserID, winner.LapMs).Scan(
+		&tcMode, &tcStrength, &absMode, &absStrength, &winningVer,
+	); err == nil {
+		_, _, _, _, zeroAssist = (model.AssistConfig{
+			TCMode:      tcMode,
+			TCStrength:  tcStrength,
+			ABSMode:     absMode,
+			ABSStrength: absStrength,
+		}).DerivedBooleans()
+		if winningVer > 0 {
+			actualVer = winningVer
+		}
+	}
+
+	verName := constant.VersionDisplay(actualVer)
+	if verName == "" {
+		verName = strconv.Itoa(int(actualVer))
+	}
+
+	return RecordBroadcastEvent{
+		EventKind:        evKind,
+		GPIndex:          int(gpIndex),
+		TrackName:        constant.TrackName(int(gpIndex)),
+		LapMs:            winner.LapMs,
+		LapDisplay:       common.FormatLapMs(winner.LapMs),
+		VersionCode:      actualVer,
+		VersionName:      verName,
+		ZeroAssist:       zeroAssist,
+		UserID:           winner.UserID,
+		Username:         username,
+		RegSeq:           regSeq,
+		MemberOpenID:     memberOpenID,
+		TelegramID:       tgID,
+		TelegramUsername: tgUsername,
+	}, true
+}
+
+// BroadcastLapChange inspects committed records after an admin add/edit and triggers BroadcastRecordAsync
+// when targetLapMs (held by targetUserID when provided) holds the current alltime or version record.
+func BroadcastLapChange(pool *pgxpool.Pool, gpIndex int16, versionCode, targetLapMs int32, targetUserID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cur := queryDimRecords(ctx, pool, gpIndex, versionCode)
+	allHit := recordMatchesLap(cur.Alltime, targetLapMs, targetUserID)
+	verHit := recordMatchesLap(cur.Version, targetLapMs, targetUserID)
+	evKind, winner := resolveWinningRecord(allHit, verHit, cur)
+	if ev, ok := buildRecordBroadcastEvent(ctx, pool, gpIndex, versionCode, evKind, winner); ok {
+		BroadcastRecordAsync(pool, ev)
+	}
+}
+
+// BroadcastLapChangeIfChanged compares pre-recalc and post-commit records after an admin delete and triggers
+// BroadcastRecordAsync only when a record changed and a replacement record remains.
+func BroadcastLapChangeIfChanged(pool *pgxpool.Pool, gpIndex int16, versionCode int32, before DimRecords) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cur := queryDimRecords(ctx, pool, gpIndex, versionCode)
+	allChanged := !sameRecordSnapshot(before.Alltime, cur.Alltime)
+	verChanged := !sameRecordSnapshot(before.Version, cur.Version)
+	if !allChanged && !verChanged {
+		return
+	}
+	evKind, winner := resolveWinningRecord(allChanged, verChanged, cur)
+	if ev, ok := buildRecordBroadcastEvent(ctx, pool, gpIndex, versionCode, evKind, winner); ok {
+		BroadcastRecordAsync(pool, ev)
+	}
+}
+
 // BroadcastRecordAsync sends enabled broadcast rules across QQ broadcast groups and Telegram broadcast chats.
 func BroadcastRecordAsync(pool *pgxpool.Pool, ev RecordBroadcastEvent) {
+	broadcastWG.Add(1)
 	go func() {
+		defer broadcastWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 

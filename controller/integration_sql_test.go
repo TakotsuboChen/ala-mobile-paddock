@@ -136,7 +136,11 @@ func doJSON(t *testing.T, r http.Handler, method, path, bearer string, body any)
 
 func TestFullMobileBotAdminPostgresE2E(t *testing.T) {
 	pool, r, cleanup := setupTestEnv(t)
-	defer cleanup()
+	defer func() {
+		service.WaitBroadcasts()
+		_, _ = service.DrainBroadcastQueues()
+		cleanup()
+	}()
 	ctx := context.Background()
 
 	// 1. Register request + idempotent repeat + password mismatch 409
@@ -440,6 +444,41 @@ func TestFullMobileBotAdminPostgresE2E(t *testing.T) {
 	if err != nil || !existed || len(rules) != 0 {
 		t.Fatalf("CRITICAL: expected empty rules when key='[]' exists, got len=%d existed=%v err=%v", len(rules), existed, err)
 	}
+
+	// 8.1.0 (200151) + 4 new DLC tracks (gp_index 16..19) and out-of-range rejection (>=20)
+	dlcLap := doJSON(t, r, "POST", "/v1/laps", token, map[string]any{
+		"gp_index":     16,
+		"version_code": 200151,
+		"lap_ms":       91234,
+		"pedal_mode":   "dual",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if dlcLap.Code != 200 || !strings.Contains(dlcLap.Body.String(), `"personal_best":true`) {
+		t.Fatalf("8.1.0 DLC lap upload failed: %d %s", dlcLap.Code, dlcLap.Body.String())
+	}
+	dlcBoard := doJSON(t, r, "GET", "/v1/leaderboard/track/16?version=200151", "", nil)
+	if dlcBoard.Code != 200 || !strings.Contains(dlcBoard.Body.String(), "滨海湾市街赛道") {
+		t.Fatalf("8.1.0 DLC track board failed: %d %s", dlcBoard.Code, dlcBoard.Body.String())
+	}
+	badGP := doJSON(t, r, "POST", "/v1/laps", token, map[string]any{
+		"gp_index":     20,
+		"version_code": 200151,
+		"lap_ms":       70000,
+	})
+	if badGP.Code != 400 {
+		t.Fatalf("expected 400 for out-of-range gp_index=20, got %d %s", badGP.Code, badGP.Body.String())
+	}
+	stCheck := doJSON(t, r, "GET", "/api/status", "", nil)
+	if stCheck.Code != 200 || !strings.Contains(stCheck.Body.String(), `"🇺🇸 迈阿密国际赛道"`) || !strings.Contains(stCheck.Body.String(), `"code":200151`) {
+		t.Fatalf("expected 8.1.0 and 20 tracks in /api/status, got %d %s", stCheck.Code, stCheck.Body.String())
+	}
+	ovCheck := doJSON(t, r, "GET", "/api/public/overview", "", nil)
+	if ovCheck.Code != 200 || !strings.Contains(ovCheck.Body.String(), `"total_tracks":20`) {
+		t.Fatalf("expected total_tracks=20 in /api/public/overview, got %d %s", ovCheck.Code, ovCheck.Body.String())
+	}
 }
 
 func TestLegacySqlxUpgradeAndWebhooks(t *testing.T) {
@@ -534,5 +573,340 @@ func TestLegacySqlxUpgradeAndWebhooks(t *testing.T) {
 	stRec := doJSON(t, r, "GET", "/api/status", "", nil)
 	if stRec.Code != 200 || !strings.Contains(stRec.Body.String(), `"version":"2.0.0"`) {
 		t.Fatalf("unexpected /api/status: %d %s", stRec.Code, stRec.Body.String())
+	}
+}
+
+func TestAdminLapBroadcastParityPostgres(t *testing.T) {
+	pool, r, cleanup := setupTestEnv(t)
+	defer func() {
+		service.WaitBroadcasts()
+		_, _ = service.DrainBroadcastQueues()
+		cleanup()
+	}()
+	service.WaitBroadcasts()
+	_, _ = service.DrainBroadcastQueues()
+	ctx := context.Background()
+
+	// Configure QQ broadcast group & Telegram broadcast chat (preset rules active when bot_message_rules absent).
+	if err := model.SetConfigsTx(ctx, pool, map[string]string{
+		"bot_broadcast_groups": "qq-grp-1",
+		"tg_broadcast_chats":   "-100123456",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two drivers (one with QQ+TG bound, one with TG username only).
+	driver1ID := uuid.Must(uuid.NewV7())
+	driver2ID := uuid.Must(uuid.NewV7())
+	pwHash, _ := common.HashPassword("driverpass1")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, username, pass_hash, reg_seq, member_openid, telegram_id, telegram_username)
+		VALUES
+			($1, 'AlphaDriver', $3, nextval('user_reg_seq'), 'openid-alpha', 10001, 'alpha_tg'),
+			($2, 'BetaDriver', $3, nextval('user_reg_seq'), NULL, 10002, 'beta_tg')
+	`, driver1ID, driver2ID, pwHash); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin login.
+	adminLogin := doJSON(t, r, "POST", "/api/user/login", "", map[string]string{
+		"username": "Takotsubo",
+		"password": "admin-secret-pw",
+	})
+	if adminLogin.Code != 200 {
+		t.Fatalf("admin login failed: %d %s", adminLogin.Code, adminLogin.Body.String())
+	}
+	var adminBundle struct {
+		Data struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(adminLogin.Body.Bytes(), &adminBundle)
+	adminTok := adminBundle.Data.AccessToken
+
+	drainBoth := func() ([]string, []*service.BotResponse) {
+		service.WaitBroadcasts()
+		return service.DrainBroadcastQueues()
+	}
+
+	// 1. Admin manual add breaking alltime + version (zero assist -> gold template).
+	add1 := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver1ID.String(),
+		"gp_index":     16,
+		"version_code": 200151,
+		"lap_ms":       90000,
+		"pedal_mode":   "dual",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if add1.Code != 200 {
+		t.Fatalf("admin add1 failed: %d %s", add1.Code, add1.Body.String())
+	}
+	var add1Resp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(add1.Body.Bytes(), &add1Resp)
+	lapAlpha90 := add1Resp.Data.LapID
+
+	qqMsgs, tgMsgs := drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast on record_alltime add, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "刷新了全服历史最快圈速") ||
+		!strings.Contains(qqMsgs[0], "金标认证") ||
+		!strings.Contains(qqMsgs[0], "AlphaDriver") ||
+		!strings.Contains(qqMsgs[0], `<qqbot-at-user id="openid-alpha" />`) ||
+		!strings.Contains(qqMsgs[0], "滨海湾市街赛道") {
+		t.Fatalf("unexpected QQ add1 payload: %q", qqMsgs[0])
+	}
+	if !strings.Contains(tgMsgs[0].Text, "刷新了全服历史最快圈速") || !strings.Contains(tgMsgs[0].Text, "@alpha_tg") {
+		t.Fatalf("unexpected TG add1 payload: %q", tgMsgs[0].Text)
+	}
+
+	// 2. Admin manual add for another version (8.0.6, slower than 8.1.0 alltime) -> breaks ONLY version 8.0.6 record!
+	add2 := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver2ID.String(),
+		"gp_index":     16,
+		"version_code": 200150,
+		"lap_ms":       92000,
+	})
+	if add2.Code != 200 {
+		t.Fatalf("admin add2 failed: %d %s", add2.Code, add2.Body.String())
+	}
+	var add2Resp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(add2.Body.Bytes(), &add2Resp)
+	lapBeta92 := add2Resp.Data.LapID
+
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast on version record add, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "刷新了 8.0.6 版本的全服最快圈速") ||
+		strings.Contains(qqMsgs[0], "金标认证") ||
+		!strings.Contains(qqMsgs[0], "BetaDriver") {
+		t.Fatalf("unexpected QQ add2 payload: %q", qqMsgs[0])
+	}
+
+	// 2b. Admin manual add tied with existing alltime record (90000ms for Beta, losing created_at tie to Alpha) -> must NOT spuriously re-broadcast Alpha.
+	addTie := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver2ID.String(),
+		"gp_index":     16,
+		"version_code": 200151,
+		"lap_ms":       90000,
+	})
+	if addTie.Code != 200 {
+		t.Fatalf("admin addTie failed: %d %s", addTie.Code, addTie.Body.String())
+	}
+	var addTieResp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(addTie.Body.Bytes(), &addTieResp)
+	lapBetaTie90 := addTieResp.Data.LapID
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts on losing tie add, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 3. Admin manual add slower non-record lap (95000ms on 8.0.6) -> silent.
+	addSlow := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver1ID.String(),
+		"gp_index":     16,
+		"version_code": 200150,
+		"lap_ms":       95000,
+	})
+	if addSlow.Code != 200 {
+		t.Fatalf("admin addSlow failed: %d %s", addSlow.Code, addSlow.Body.String())
+	}
+	var addSlowResp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(addSlow.Body.Bytes(), &addSlowResp)
+	lapAlphaSlow95 := addSlowResp.Data.LapID
+
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts for slower non-record add, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 4. Admin edits Beta's 8.0.6 lap from 92000ms -> 89000ms with zero assist -> breaks alltime record!
+	updFaster := doJSON(t, r, "PUT", "/api/paddock/laps/"+lapBeta92, adminTok, map[string]any{
+		"lap_ms":       89000,
+		"pedal_mode":   "dual",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if updFaster.Code != 200 {
+		t.Fatalf("admin updFaster failed: %d %s", updFaster.Code, updFaster.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast on edit breaking record, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "刷新了全服历史最快圈速") ||
+		!strings.Contains(qqMsgs[0], "1:29.000") ||
+		!strings.Contains(qqMsgs[0], "金标认证") ||
+		!strings.Contains(qqMsgs[0], "BetaDriver") {
+		t.Fatalf("unexpected QQ edit broadcast: %q", qqMsgs[0])
+	}
+
+	// 5. Auto-hidden lap added for a user with hidden_missing_at set does NOT become a record and stays silent;
+	//    editing its assist config keeping lap_ms=88000 unhides it and broadcasts gold record_alltime!
+	if _, err := pool.Exec(ctx, `UPDATE users SET hidden_missing_at = now() WHERE id = $1`, driver1ID); err != nil {
+		t.Fatal(err)
+	}
+	addHidden := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver1ID.String(),
+		"gp_index":     16,
+		"version_code": 200151,
+		"lap_ms":       88000,
+	})
+	if addHidden.Code != 200 {
+		t.Fatalf("admin addHidden failed: %d %s", addHidden.Code, addHidden.Body.String())
+	}
+	var addHiddenResp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(addHidden.Body.Bytes(), &addHiddenResp)
+	lapHidden88 := addHiddenResp.Data.LapID
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts for auto-hidden backfill lap, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	updUnhide := doJSON(t, r, "PUT", "/api/paddock/laps/"+lapHidden88, adminTok, map[string]any{
+		"lap_ms":       88000,
+		"pedal_mode":   "dual",
+		"tc_mode":      "custom",
+		"tc_strength":  "off",
+		"abs_mode":     "custom",
+		"abs_strength": "off",
+	})
+	if updUnhide.Code != 200 {
+		t.Fatalf("admin updUnhide failed: %d %s", updUnhide.Code, updUnhide.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast when editing assist unhides record lap, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "1:28.000") || !strings.Contains(qqMsgs[0], "金标认证") || !strings.Contains(qqMsgs[0], "AlphaDriver") {
+		t.Fatalf("unexpected QQ unhide broadcast: %q", qqMsgs[0])
+	}
+	// Delete the 88000ms lap so Beta's 89000ms becomes alltime again and triggers delete fallback before step 6.
+	if delH := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapHidden88, adminTok, nil); delH.Code != 200 {
+		t.Fatalf("admin delHidden failed: %d %s", delH.Code, delH.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || !strings.Contains(qqMsgs[0], "1:29.000") || !strings.Contains(qqMsgs[0], "BetaDriver") {
+		t.Fatalf("expected delete fallback back to Beta 89000ms, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 6. Admin edits non-record lap (95000ms -> 94000ms) -> silent.
+	updSlow := doJSON(t, r, "PUT", "/api/paddock/laps/"+lapAlphaSlow95, adminTok, map[string]any{
+		"lap_ms": 94000,
+	})
+	if updSlow.Code != 200 {
+		t.Fatalf("admin updSlow failed: %d %s", updSlow.Code, updSlow.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts on slower edit, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 6. Admin deletes non-record lap (94000ms) -> silent.
+	delSlow := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapAlphaSlow95, adminTok, nil)
+	if delSlow.Code != 200 {
+		t.Fatalf("admin delSlow failed: %d %s", delSlow.Code, delSlow.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts on non-record delete, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	// 7. Delete version-only record when alltime is held in another version (Beta holds 89000ms in 8.0.6,
+	//    while Alpha holds 90000ms in 8.1.0 vs Beta's 90000ms tie, wait: add a 91000ms lap for Alpha in 8.0.6 first
+	//    Wait - delete Beta's 90000ms tie lap first (non-record in 8.1.0), then test deleting 8.1.0 alltime-behind-8.0.6 record!):
+	//    Right now: 8.0.6 = Beta 89000ms (alltime + v200150), 8.1.0 = Alpha 90000ms (v200151), Beta 90000ms (tie, not record).
+	//    Delete Beta's non-record tie lap -> silent.
+	delTie := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapBetaTie90, adminTok, nil)
+	if delTie.Code != 200 {
+		t.Fatalf("admin delTie failed: %d %s", delTie.Code, delTie.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts on non-record tie delete, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+
+	//    Now add an 8.1.0 lap for Beta at 91000ms (slower than Alpha 90000ms), then delete Alpha's 90000ms (8.1.0 version record only, since alltime=89000ms is in 8.0.6) -> broadcasts record_version for Beta 91000ms!
+	addBeta91 := doJSON(t, r, "POST", "/api/paddock/laps", adminTok, map[string]any{
+		"user_id":      driver2ID.String(),
+		"gp_index":     16,
+		"version_code": 200151,
+		"lap_ms":       91000,
+	})
+	if addBeta91.Code != 200 {
+		t.Fatalf("admin addBeta91 failed: %d %s", addBeta91.Code, addBeta91.Body.String())
+	}
+	var addBeta91Resp struct {
+		Data struct {
+			LapID string `json:"lap_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(addBeta91.Body.Bytes(), &addBeta91Resp)
+	lapBeta91 := addBeta91Resp.Data.LapID
+	_, _ = drainBoth()
+
+	delVerOnly := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapAlpha90, adminTok, nil)
+	if delVerOnly.Code != 200 {
+		t.Fatalf("admin delVerOnly failed: %d %s", delVerOnly.Code, delVerOnly.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast on version-only delete fallback, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "刷新了 8.1.0 版本的全服最快圈速") ||
+		!strings.Contains(qqMsgs[0], "BetaDriver") ||
+		!strings.Contains(qqMsgs[0], "1:31.000") {
+		t.Fatalf("unexpected QQ version-only delete fallback: %q", qqMsgs[0])
+	}
+
+	// 8. Admin deletes Beta's 89000ms alltime record (leaving Beta's 91000ms in 8.1.0) -> broadcasts Beta taking record_alltime!
+	delAlltime := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapBeta92, adminTok, nil)
+	if delAlltime.Code != 200 {
+		t.Fatalf("admin delAlltime failed: %d %s", delAlltime.Code, delAlltime.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 1 || len(tgMsgs) != 1 {
+		t.Fatalf("expected 1 QQ + 1 TG broadcast when deleting alltime record leaves fallback, got qq=%d tg=%d", len(qqMsgs), len(tgMsgs))
+	}
+	if !strings.Contains(qqMsgs[0], "刷新了全服历史最快圈速") ||
+		!strings.Contains(qqMsgs[0], "BetaDriver") ||
+		!strings.Contains(qqMsgs[0], "1:31.000") {
+		t.Fatalf("unexpected QQ delete-fallback broadcast: %q", qqMsgs[0])
+	}
+
+	// 9. Admin deletes the sole remaining lap on track -> silent (no replacement record remains).
+	delLast := doJSON(t, r, "DELETE", "/api/paddock/laps/"+lapBeta91, adminTok, nil)
+	if delLast.Code != 200 {
+		t.Fatalf("admin delLast failed: %d %s", delLast.Code, delLast.Body.String())
+	}
+	qqMsgs, tgMsgs = drainBoth()
+	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
+		t.Fatalf("expected zero broadcasts when deleting sole remaining lap, got qq=%v tg=%v", qqMsgs, tgMsgs)
 	}
 }
