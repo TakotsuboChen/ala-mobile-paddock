@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,7 +50,8 @@ func setupTestEnv(t *testing.T) (*pgxpool.Pool, *gin.Engine, func()) {
 
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE admin_auth_sessions, admins, hidden_missing_laps, app_logs,
-		               reset_codes, best_laps, records, laps, pending_regs, sessions, users, configs
+		               reset_codes, best_laps, records, laps, pending_regs, sessions, users, configs,
+		               paddock_docs, paddock_doc_assets
 		CASCADE
 	`)
 	if err != nil {
@@ -1051,5 +1053,509 @@ func TestAdminLapBroadcastParityPostgres(t *testing.T) {
 	qqMsgs, tgMsgs = drainBoth()
 	if len(qqMsgs) != 0 || len(tgMsgs) != 0 {
 		t.Fatalf("expected zero broadcasts when deleting sole remaining lap, got qq=%v tg=%v", qqMsgs, tgMsgs)
+	}
+}
+
+func TestDocsCRUDAndVisibilityPostgres(t *testing.T) {
+	_, r, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// 1. Anonymous admin doc endpoints must reject with 401.
+	if rec := doJSON(t, r, "GET", "/api/paddock/docs", "", nil); rec.Code != 401 {
+		t.Fatalf("anonymous GET /api/paddock/docs want 401 got %d", rec.Code)
+	}
+	if rec := doJSON(t, r, "POST", "/api/paddock/docs", "", map[string]any{"slug": "a", "title": "A"}); rec.Code != 401 {
+		t.Fatalf("anonymous POST /api/paddock/docs want 401 got %d", rec.Code)
+	}
+
+	// 2. Public docs list is empty initially.
+	pubEmpty := doJSON(t, r, "GET", "/api/public/docs", "", nil)
+	if pubEmpty.Code != 200 {
+		t.Fatalf("GET /api/public/docs want 200 got %d: %s", pubEmpty.Code, pubEmpty.Body.String())
+	}
+	var listResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []model.DocSummary `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(pubEmpty.Body.Bytes(), &listResp)
+	if len(listResp.Data.Items) != 0 {
+		t.Fatalf("expected 0 initial public docs, got %d", len(listResp.Data.Items))
+	}
+
+	// 3. Admin login.
+	loginRec := doJSON(t, r, "POST", "/api/user/login", "", map[string]string{
+		"username": "Takotsubo",
+		"password": "admin-secret-pw",
+	})
+	if loginRec.Code != 200 {
+		t.Fatalf("admin login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Data struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	adminTok := loginResp.Data.AccessToken
+
+	// 4. Reject invalid/reserved slugs.
+	if bad := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":  "new",
+		"title": "Bad Reserved Slug",
+	}); bad.Code != 400 {
+		t.Fatalf("reserved slug want 400 got %d", bad.Code)
+	}
+	if bad := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":  "bad/slug",
+		"title": "Bad Chars",
+	}); bad.Code != 400 {
+		t.Fatalf("malformed slug want 400 got %d", bad.Code)
+	}
+
+	// 5. Create one published doc + one draft doc.
+	createPub := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":         "getting-started",
+		"title":        "快速上手",
+		"summary":      "围场入门指南",
+		"content":      "# 快速上手\n\n$E = mc^2$",
+		"is_published": true,
+	})
+	if createPub.Code != 200 {
+		t.Fatalf("create published doc failed: %d %s", createPub.Code, createPub.Body.String())
+	}
+	var docResp struct {
+		Data model.Doc `json:"data"`
+	}
+	_ = json.Unmarshal(createPub.Body.Bytes(), &docResp)
+	pubID := docResp.Data.ID.String()
+
+	createDraft := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":         "draft-notes",
+		"title":        "内部草稿",
+		"content":      "仅管理员可见内容",
+		"is_published": false,
+	})
+	if createDraft.Code != 200 {
+		t.Fatalf("create draft doc failed: %d %s", createDraft.Code, createDraft.Body.String())
+	}
+	var draftResp struct {
+		Data model.Doc `json:"data"`
+	}
+	_ = json.Unmarshal(createDraft.Body.Bytes(), &draftResp)
+	draftID := draftResp.Data.ID.String()
+
+	// Duplicate slug rejected with 409.
+	dup := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":  "getting-started",
+		"title": "重复 Slug",
+	})
+	if dup.Code != 409 {
+		t.Fatalf("duplicate slug want 409 got %d", dup.Code)
+	}
+
+	// 6. Public sees only published; draft returns 404; admin sees both.
+	pubList := doJSON(t, r, "GET", "/api/public/docs", "", nil)
+	_ = json.Unmarshal(pubList.Body.Bytes(), &listResp)
+	if len(listResp.Data.Items) != 1 || listResp.Data.Items[0].Slug != "getting-started" {
+		t.Fatalf("unexpected public list: %+v", listResp.Data.Items)
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/draft-notes", "", nil); rec.Code != 404 {
+		t.Fatalf("public GET draft doc want 404 got %d", rec.Code)
+	}
+	pubDetail := doJSON(t, r, "GET", "/api/public/docs/page/getting-started", "", nil)
+	if pubDetail.Code != 200 {
+		t.Fatalf("public GET published doc failed: %d", pubDetail.Code)
+	}
+	_ = json.Unmarshal(pubDetail.Body.Bytes(), &docResp)
+	if !strings.Contains(docResp.Data.Content, "$E = mc^2$") {
+		t.Fatalf("unexpected public doc content: %q", docResp.Data.Content)
+	}
+
+	adminList := doJSON(t, r, "GET", "/api/paddock/docs", adminTok, nil)
+	_ = json.Unmarshal(adminList.Body.Bytes(), &listResp)
+	if len(listResp.Data.Items) != 2 {
+		t.Fatalf("admin list want 2 got %d", len(listResp.Data.Items))
+	}
+	if admDraft := doJSON(t, r, "GET", "/api/paddock/docs/draft-notes", adminTok, nil); admDraft.Code != 200 {
+		t.Fatalf("admin GET draft by slug want 200 got %d", admDraft.Code)
+	}
+
+	// 7. Publish draft + reorder [draft, pub] -> public list reflects order [draft-notes, getting-started].
+	upd := doJSON(t, r, "PUT", "/api/paddock/docs/"+draftID, adminTok, map[string]any{
+		"is_published": true,
+		"content":      "已发布正文",
+	})
+	if upd.Code != 200 {
+		t.Fatalf("update draft failed: %d %s", upd.Code, upd.Body.String())
+	}
+	reorder := doJSON(t, r, "POST", "/api/paddock/docs/reorder", adminTok, map[string]any{
+		"ids": []string{draftID, pubID},
+	})
+	if reorder.Code != 200 {
+		t.Fatalf("reorder failed: %d %s", reorder.Code, reorder.Body.String())
+	}
+	pubList2 := doJSON(t, r, "GET", "/api/public/docs", "", nil)
+	_ = json.Unmarshal(pubList2.Body.Bytes(), &listResp)
+	if len(listResp.Data.Items) != 2 || listResp.Data.Items[0].Slug != "draft-notes" || listResp.Data.Items[1].Slug != "getting-started" {
+		t.Fatalf("expected reordered public list [draft-notes, getting-started], got %+v", listResp.Data.Items)
+	}
+
+	// 8. Delete one doc and verify 404 afterwards.
+	del := doJSON(t, r, "DELETE", "/api/paddock/docs/"+draftID, adminTok, nil)
+	if del.Code != 200 {
+		t.Fatalf("delete doc failed: %d %s", del.Code, del.Body.String())
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/draft-notes", "", nil); rec.Code != 404 {
+		t.Fatalf("deleted doc want 404 got %d", rec.Code)
+	}
+}
+
+func TestDocsHierarchyFoldersAndCascadePostgres(t *testing.T) {
+	_, r, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	loginRec := doJSON(t, r, "POST", "/api/user/login", "", map[string]string{
+		"username": "Takotsubo",
+		"password": "admin-secret-pw",
+	})
+	if loginRec.Code != 200 {
+		t.Fatalf("admin login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Data struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	adminTok := loginResp.Data.AccessToken
+
+	type listEnvelope struct {
+		Data struct {
+			Items []model.DocSummary `json:"items"`
+		} `json:"data"`
+	}
+	type docEnvelope struct {
+		Data model.Doc `json:"data"`
+	}
+
+	// 1. Create an empty pure folder -> admin sees it, public visitor list must hide empty folder.
+	createFolder := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"node_type":    "folder",
+		"slug":         "guides",
+		"title":        "使用指南",
+		"summary":      "安装与配置指引",
+		"is_published": true,
+	})
+	if createFolder.Code != 200 {
+		t.Fatalf("create folder failed: %d %s", createFolder.Code, createFolder.Body.String())
+	}
+	var folderResp docEnvelope
+	_ = json.Unmarshal(createFolder.Body.Bytes(), &folderResp)
+	folderID := folderResp.Data.ID.String()
+	if folderResp.Data.NodeType != model.DocNodeFolder || folderResp.Data.FullPath != "guides" {
+		t.Fatalf("unexpected folder fields: %+v", folderResp.Data)
+	}
+
+	var pubList listEnvelope
+	_ = json.Unmarshal(doJSON(t, r, "GET", "/api/public/docs", "", nil).Body.Bytes(), &pubList)
+	if len(pubList.Data.Items) != 0 {
+		t.Fatalf("empty pure folder must not appear in public list, got %+v", pubList.Data.Items)
+	}
+
+	// Direct public read of folder full_path must return 404.
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/guides", "", nil); rec.Code != 404 {
+		t.Fatalf("public GET pure folder want 404 got %d", rec.Code)
+	}
+
+	// 2. Create published parent doc inside folder + published sub-doc inside parent doc -> multi-segment path.
+	createParentDoc := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"parent_id":    folderID,
+		"node_type":    "doc",
+		"slug":         "install",
+		"title":        "安装说明",
+		"content":      "# 安装说明",
+		"is_published": true,
+	})
+	if createParentDoc.Code != 200 {
+		t.Fatalf("create parent doc in folder failed: %d %s", createParentDoc.Code, createParentDoc.Body.String())
+	}
+	var parentDocResp docEnvelope
+	_ = json.Unmarshal(createParentDoc.Body.Bytes(), &parentDocResp)
+	parentDocID := parentDocResp.Data.ID.String()
+	if parentDocResp.Data.FullPath != "guides/install" {
+		t.Fatalf("expected full_path guides/install, got %q", parentDocResp.Data.FullPath)
+	}
+
+	createChildDoc := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"parent_id":    parentDocID,
+		"node_type":    "doc",
+		"slug":         "lspatch",
+		"title":        "NPatch 共存安装",
+		"content":      "# NPatch 共存安装",
+		"is_published": true,
+	})
+	if createChildDoc.Code != 200 {
+		t.Fatalf("create child doc failed: %d %s", createChildDoc.Code, createChildDoc.Body.String())
+	}
+	var childDocResp docEnvelope
+	_ = json.Unmarshal(createChildDoc.Body.Bytes(), &childDocResp)
+	childDocID := childDocResp.Data.ID.String()
+	if childDocResp.Data.FullPath != "guides/install/lspatch" {
+		t.Fatalf("expected full_path guides/install/lspatch, got %q", childDocResp.Data.FullPath)
+	}
+
+	// Public now shows [guides (depth 0), install (depth 1), lspatch (depth 2)] and serves deep paths.
+	_ = json.Unmarshal(doJSON(t, r, "GET", "/api/public/docs", "", nil).Body.Bytes(), &pubList)
+	if len(pubList.Data.Items) != 3 {
+		t.Fatalf("expected 3 items in public tree, got %+v", pubList.Data.Items)
+	}
+	if pubList.Data.Items[0].Depth != 0 || pubList.Data.Items[1].Depth != 1 || pubList.Data.Items[2].Depth != 2 {
+		t.Fatalf("unexpected depths: %+v", pubList.Data.Items)
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/guides/install/lspatch", "", nil); rec.Code != 200 {
+		t.Fatalf("public GET deep child doc want 200 got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Sibling slug in a DIFFERENT folder can reuse "install" without conflict.
+	createFolder2 := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"node_type":    "folder",
+		"slug":         "faq",
+		"title":        "常见问题",
+		"is_published": true,
+	})
+	var folder2Resp docEnvelope
+	_ = json.Unmarshal(createFolder2.Body.Bytes(), &folder2Resp)
+	folder2ID := folder2Resp.Data.ID.String()
+
+	reuseSlug := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"parent_id":    folder2ID,
+		"node_type":    "doc",
+		"slug":         "install",
+		"title":        "安装问题汇总",
+		"content":      "# FAQ 安装",
+		"is_published": true,
+	})
+	if reuseSlug.Code != 200 {
+		t.Fatalf("same slug under different parent want 200 got %d: %s", reuseSlug.Code, reuseSlug.Body.String())
+	}
+	var faqDocResp docEnvelope
+	_ = json.Unmarshal(reuseSlug.Body.Bytes(), &faqDocResp)
+	faqDocID := faqDocResp.Data.ID.String()
+
+	// 3. Turning parent doc into draft hides parent doc, child doc, AND leaves empty folder hidden on public side.
+	hideParent := doJSON(t, r, "PUT", "/api/paddock/docs/"+parentDocID, adminTok, map[string]any{
+		"is_published": false,
+	})
+	if hideParent.Code != 200 {
+		t.Fatalf("hide parent doc failed: %d %s", hideParent.Code, hideParent.Body.String())
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/guides/install/lspatch", "", nil); rec.Code != 404 {
+		t.Fatalf("child under draft parent must return 404 on public GET, got %d", rec.Code)
+	}
+	_ = json.Unmarshal(doJSON(t, r, "GET", "/api/public/docs", "", nil).Body.Bytes(), &pubList)
+	// Only faq + faq/install remain publicly visible; guides has no published docs so it's pruned too.
+	if len(pubList.Data.Items) != 2 || pubList.Data.Items[0].FullPath != "faq" || pubList.Data.Items[1].FullPath != "faq/install" {
+		t.Fatalf("expected only [faq, faq/install], got %+v", pubList.Data.Items)
+	}
+
+	// Re-publish parent doc.
+	_ = doJSON(t, r, "PUT", "/api/paddock/docs/"+parentDocID, adminTok, map[string]any{"is_published": true})
+
+	// 4. Rename folder slug -> cascading full_path update for all descendants; cycle move rejected with 400.
+	if cycle := doJSON(t, r, "PUT", "/api/paddock/docs/"+folderID, adminTok, map[string]any{
+		"parent_id": childDocID,
+	}); cycle.Code != 400 {
+		t.Fatalf("moving folder under descendant want 400 got %d: %s", cycle.Code, cycle.Body.String())
+	}
+	renameFolder := doJSON(t, r, "PUT", "/api/paddock/docs/"+folderID, adminTok, map[string]any{
+		"slug": "manual",
+	})
+	if renameFolder.Code != 200 {
+		t.Fatalf("rename folder failed: %d %s", renameFolder.Code, renameFolder.Body.String())
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/guides/install/lspatch", "", nil); rec.Code != 404 {
+		t.Fatalf("old path should be 404 after folder rename, got %d", rec.Code)
+	}
+	if rec := doJSON(t, r, "GET", "/api/public/docs/page/manual/install/lspatch", "", nil); rec.Code != 200 {
+		t.Fatalf("new cascaded path want 200 got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Non-empty delete must reject with 409; moving child to root (parent_id: null) empties parent so it can be deleted.
+	if delNonEmpty := doJSON(t, r, "DELETE", "/api/paddock/docs/"+parentDocID, adminTok, nil); delNonEmpty.Code != 409 {
+		t.Fatalf("delete non-empty parent want 409 got %d: %s", delNonEmpty.Code, delNonEmpty.Body.String())
+	}
+	moveToRoot := doJSON(t, r, "PUT", "/api/paddock/docs/"+childDocID, adminTok, map[string]any{
+		"parent_id": nil,
+	})
+	if moveToRoot.Code != 200 {
+		t.Fatalf("move child to root failed: %d %s", moveToRoot.Code, moveToRoot.Body.String())
+	}
+	var movedResp docEnvelope
+	_ = json.Unmarshal(moveToRoot.Body.Bytes(), &movedResp)
+	if movedResp.Data.FullPath != "lspatch" || movedResp.Data.ParentID != nil {
+		t.Fatalf("expected root path lspatch, got %+v", movedResp.Data)
+	}
+	// Now parentDoc (manual/install) has no children and can be deleted cleanly.
+	if delNowEmpty := doJSON(t, r, "DELETE", "/api/paddock/docs/"+parentDocID, adminTok, nil); delNowEmpty.Code != 200 {
+		t.Fatalf("delete now-empty parent want 200 got %d: %s", delNowEmpty.Code, delNowEmpty.Body.String())
+	}
+	// Clean up remaining nodes to verify delete order rules.
+	if rec := doJSON(t, r, "DELETE", "/api/paddock/docs/"+folderID, adminTok, nil); rec.Code != 200 {
+		t.Fatalf("delete empty folder want 200 got %d", rec.Code)
+	}
+	_ = doJSON(t, r, "DELETE", "/api/paddock/docs/"+faqDocID, adminTok, nil)
+	if rec := doJSON(t, r, "DELETE", "/api/paddock/docs/"+folder2ID, adminTok, nil); rec.Code != 200 {
+		t.Fatalf("delete empty folder2 want 200 got %d", rec.Code)
+	}
+}
+
+func doMultipartFile(t *testing.T, r http.Handler, path, bearer, field, filename string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile(field, filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestDocAssetsS3AndPureTextEnforcementPostgres(t *testing.T) {
+	_, r, cleanup := setupTestEnv(t)
+	defer cleanup()
+
+	// 1. Anonymous asset calls must be rejected.
+	if rec := doJSON(t, r, "GET", "/api/paddock/docs/assets", "", nil); rec.Code != 401 {
+		t.Fatalf("anonymous GET /api/paddock/docs/assets want 401 got %d", rec.Code)
+	}
+
+	loginRec := doJSON(t, r, "POST", "/api/user/login", "", map[string]string{
+		"username": "Takotsubo",
+		"password": "admin-secret-pw",
+	})
+	if loginRec.Code != 200 {
+		t.Fatalf("admin login failed: %d", loginRec.Code)
+	}
+	var loginResp struct {
+		Data struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+	adminTok := loginResp.Data.AccessToken
+
+	// 2. Reject inline base64 data: URIs in Markdown body & summary, while allowing fenced code examples.
+	inlineBase64 := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":    "bad-inline-img",
+		"title":   "禁止内联图",
+		"content": "![img](data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==)",
+	})
+	if inlineBase64.Code != 400 {
+		t.Fatalf("inline base64 image want 400 got %d: %s", inlineBase64.Code, inlineBase64.Body.String())
+	}
+
+	fencedExample := doJSON(t, r, "POST", "/api/paddock/docs", adminTok, map[string]any{
+		"slug":    "fenced-example-ok",
+		"title":   "代码块示例放行",
+		"content": "```markdown\n![demo](data:image/png;base64,AAAA)\n```",
+	})
+	if fencedExample.Code != 200 {
+		t.Fatalf("fenced code example should pass, got %d: %s", fencedExample.Code, fencedExample.Body.String())
+	}
+
+	// 3. Reject dangerous active HTML upload.
+	badHTML := doMultipartFile(t, r, "/api/paddock/docs/assets", adminTok, "file", "evil.html", []byte("<script>alert(1)</script>"))
+	if badHTML.Code != 400 {
+		t.Fatalf("html upload want 400 got %d: %s", badHTML.Code, badHTML.Body.String())
+	}
+
+	// 4. Upload PNG image -> saved in Garage S3 & accessible publicly.
+	var pngBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	im.Set(2, 2, color.RGBA{R: 255, G: 128, B: 0, A: 255})
+	_ = png.Encode(&pngBuf, im)
+
+	upImg := doMultipartFile(t, r, "/api/paddock/docs/assets", adminTok, "file", "corner-line.png", pngBuf.Bytes())
+	if upImg.Code != 200 {
+		t.Fatalf("png upload failed: %d %s", upImg.Code, upImg.Body.String())
+	}
+	var imgResp struct {
+		Data struct {
+			ID             string `json:"id"`
+			ObjectKey      string `json:"object_key"`
+			StorageBackend string `json:"storage_backend"`
+			PublicURL      string `json:"public_url"`
+			IsImage        bool   `json:"is_image"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(upImg.Body.Bytes(), &imgResp)
+	if !imgResp.Data.IsImage || imgResp.Data.StorageBackend != "garage" || !strings.HasPrefix(imgResp.Data.PublicURL, "/api/public/docs/assets/docs/") {
+		t.Fatalf("unexpected image upload response: %+v", imgResp.Data)
+	}
+
+	getImg := doJSON(t, r, "GET", imgResp.Data.PublicURL, "", nil)
+	if getImg.Code != 200 || !bytes.Equal(getImg.Body.Bytes(), pngBuf.Bytes()) {
+		t.Fatalf("GET uploaded png mismatch: code=%d len=%d", getImg.Code, getImg.Body.Len())
+	}
+	if getImg.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+
+	// 5. Upload non-image attachment (.zip) -> saved in S3 & served with Content-Disposition: attachment.
+	zipPayload := []byte("PK\x03\x04dummy-zip-payload")
+	upZip := doMultipartFile(t, r, "/api/paddock/docs/assets", adminTok, "file", "telemetry-pack.zip", zipPayload)
+	if upZip.Code != 200 {
+		t.Fatalf("zip upload failed: %d %s", upZip.Code, upZip.Body.String())
+	}
+	var zipResp struct {
+		Data struct {
+			ID        string `json:"id"`
+			PublicURL string `json:"public_url"`
+			IsImage   bool   `json:"is_image"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(upZip.Body.Bytes(), &zipResp)
+	if zipResp.Data.IsImage {
+		t.Fatalf("expected zip is_image=false")
+	}
+	getZip := doJSON(t, r, "GET", zipResp.Data.PublicURL, "", nil)
+	if getZip.Code != 200 || !bytes.Equal(getZip.Body.Bytes(), zipPayload) {
+		t.Fatalf("GET uploaded zip mismatch: code=%d", getZip.Code)
+	}
+	if !strings.Contains(getZip.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected attachment disposition on zip, got %q", getZip.Header().Get("Content-Disposition"))
+	}
+
+	// 6. Block reading non-docs/ keys (such as avatars/) via docs asset proxy.
+	if rec := doJSON(t, r, "GET", "/api/public/docs/assets/avatars/secret.jpg", "", nil); rec.Code != 404 {
+		t.Fatalf("traversal to avatars/ want 404 got %d", rec.Code)
+	}
+
+	// 7. Admin lists assets & deletes PNG asset -> public GET returns 404 afterwards.
+	listRec := doJSON(t, r, "GET", "/api/paddock/docs/assets", adminTok, nil)
+	if listRec.Code != 200 {
+		t.Fatalf("list assets failed: %d", listRec.Code)
+	}
+	delRec := doJSON(t, r, "DELETE", "/api/paddock/docs/assets/"+imgResp.Data.ID, adminTok, nil)
+	if delRec.Code != 200 {
+		t.Fatalf("delete asset failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	if rec := doJSON(t, r, "GET", imgResp.Data.PublicURL, "", nil); rec.Code != 404 {
+		t.Fatalf("deleted asset GET want 404 got %d", rec.Code)
 	}
 }

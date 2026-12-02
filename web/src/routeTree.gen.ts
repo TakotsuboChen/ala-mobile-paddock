@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
 import { Route as SignInRouteImport } from './routes/sign-in'
+import { Route as AuthenticatedDocsManageRouteImport } from './routes/_authenticated/docs-manage'
 import { Route as AuthenticatedLapsRouteImport } from './routes/_authenticated/laps'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
 import { Route as AuthenticatedProfileRouteImport } from './routes/_authenticated/profile'
@@ -23,6 +24,8 @@ import { Route as AdminLoginRouteImport } from './routes/admin/login'
 import { Route as AdminLogsRouteImport } from './routes/admin/logs'
 import { Route as AdminSettingsRouteImport } from './routes/admin/settings'
 import { Route as AdminUsersRouteImport } from './routes/admin/users'
+import { Route as DocsIndexRouteImport } from './routes/docs/index'
+import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as AuthenticatedDashboardOverviewRouteImport } from './routes/_authenticated/dashboard/overview'
 import { Route as AuthenticatedSystemSettingsIndexRouteImport } from './routes/_authenticated/system-settings/index'
 import { Route as AuthenticatedSystemSettingsBotRulesRouteImport } from './routes/_authenticated/system-settings/bot-rules'
@@ -45,6 +48,11 @@ const SignInRoute = SignInRouteImport.update({
   id: '/sign-in',
   path: '/sign-in',
   getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedDocsManageRoute = AuthenticatedDocsManageRouteImport.update({
+  id: '/docs-manage',
+  path: '/docs-manage',
+  getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedLapsRoute = AuthenticatedLapsRouteImport.update({
   id: '/laps',
@@ -101,6 +109,16 @@ const AdminUsersRoute = AdminUsersRouteImport.update({
   path: '/admin/users',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DocsIndexRoute = DocsIndexRouteImport.update({
+  id: '/docs/',
+  path: '/docs/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DocsSplatRoute = DocsSplatRouteImport.update({
+  id: '/docs/$',
+  path: '/docs/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AuthenticatedDashboardOverviewRoute =
   AuthenticatedDashboardOverviewRouteImport.update({
     id: '/dashboard/overview',
@@ -153,6 +171,7 @@ const AuthenticatedSystemSettingsTelegramBotRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/sign-in': typeof SignInRoute
+  '/docs-manage': typeof AuthenticatedDocsManageRoute
   '/laps': typeof AuthenticatedLapsRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/profile': typeof AuthenticatedProfileRoute
@@ -163,7 +182,9 @@ export interface FileRoutesByFullPath {
   '/admin/logs': typeof AdminLogsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/users': typeof AdminUsersRoute
+  '/docs/$': typeof DocsSplatRoute
   '/admin/': typeof AdminIndexRoute
+  '/docs/': typeof DocsIndexRoute
   '/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
   '/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
@@ -176,6 +197,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/sign-in': typeof SignInRoute
+  '/docs-manage': typeof AuthenticatedDocsManageRoute
   '/laps': typeof AuthenticatedLapsRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/profile': typeof AuthenticatedProfileRoute
@@ -186,7 +208,9 @@ export interface FileRoutesByTo {
   '/admin/logs': typeof AdminLogsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/users': typeof AdminUsersRoute
+  '/docs/$': typeof DocsSplatRoute
   '/admin': typeof AdminIndexRoute
+  '/docs': typeof DocsIndexRoute
   '/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
   '/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
@@ -201,6 +225,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
   '/sign-in': typeof SignInRoute
+  '/_authenticated/docs-manage': typeof AuthenticatedDocsManageRoute
   '/_authenticated/laps': typeof AuthenticatedLapsRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
   '/_authenticated/profile': typeof AuthenticatedProfileRoute
@@ -211,7 +236,9 @@ export interface FileRoutesById {
   '/admin/logs': typeof AdminLogsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/users': typeof AdminUsersRoute
+  '/docs/$': typeof DocsSplatRoute
   '/admin/': typeof AdminIndexRoute
+  '/docs/': typeof DocsIndexRoute
   '/_authenticated/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/_authenticated/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
   '/_authenticated/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
@@ -226,6 +253,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/sign-in'
+    | '/docs-manage'
     | '/laps'
     | '/logs'
     | '/profile'
@@ -236,7 +264,9 @@ export interface FileRouteTypes {
     | '/admin/logs'
     | '/admin/settings'
     | '/admin/users'
+    | '/docs/$'
     | '/admin/'
+    | '/docs/'
     | '/dashboard/overview'
     | '/system-settings/bot-rules'
     | '/system-settings/oss'
@@ -249,6 +279,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/sign-in'
+    | '/docs-manage'
     | '/laps'
     | '/logs'
     | '/profile'
@@ -259,7 +290,9 @@ export interface FileRouteTypes {
     | '/admin/logs'
     | '/admin/settings'
     | '/admin/users'
+    | '/docs/$'
     | '/admin'
+    | '/docs'
     | '/dashboard/overview'
     | '/system-settings/bot-rules'
     | '/system-settings/oss'
@@ -273,6 +306,7 @@ export interface FileRouteTypes {
     | '/'
     | '/_authenticated'
     | '/sign-in'
+    | '/_authenticated/docs-manage'
     | '/_authenticated/laps'
     | '/_authenticated/logs'
     | '/_authenticated/profile'
@@ -283,7 +317,9 @@ export interface FileRouteTypes {
     | '/admin/logs'
     | '/admin/settings'
     | '/admin/users'
+    | '/docs/$'
     | '/admin/'
+    | '/docs/'
     | '/_authenticated/dashboard/overview'
     | '/_authenticated/system-settings/bot-rules'
     | '/_authenticated/system-settings/oss'
@@ -303,7 +339,9 @@ export interface RootRouteChildren {
   AdminLogsRoute: typeof AdminLogsRoute
   AdminSettingsRoute: typeof AdminSettingsRoute
   AdminUsersRoute: typeof AdminUsersRoute
+  DocsSplatRoute: typeof DocsSplatRoute
   AdminIndexRoute: typeof AdminIndexRoute
+  DocsIndexRoute: typeof DocsIndexRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -328,6 +366,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/sign-in'
       preLoaderRoute: typeof SignInRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/_authenticated/docs-manage': {
+      id: '/_authenticated/docs-manage'
+      path: '/docs-manage'
+      fullPath: '/docs-manage'
+      preLoaderRoute: typeof AuthenticatedDocsManageRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/laps': {
       id: '/_authenticated/laps'
@@ -406,6 +451,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminUsersRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/docs/': {
+      id: '/docs/'
+      path: '/docs'
+      fullPath: '/docs/'
+      preLoaderRoute: typeof DocsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs/$': {
+      id: '/docs/$'
+      path: '/docs/$'
+      fullPath: '/docs/$'
+      preLoaderRoute: typeof DocsSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/_authenticated/dashboard/overview': {
       id: '/_authenticated/dashboard/overview'
       path: '/dashboard/overview'
@@ -466,6 +525,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface AuthenticatedRouteRouteChildren {
+  AuthenticatedDocsManageRoute: typeof AuthenticatedDocsManageRoute
   AuthenticatedLapsRoute: typeof AuthenticatedLapsRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
   AuthenticatedProfileRoute: typeof AuthenticatedProfileRoute
@@ -482,6 +542,7 @@ interface AuthenticatedRouteRouteChildren {
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
+  AuthenticatedDocsManageRoute: AuthenticatedDocsManageRoute,
   AuthenticatedLapsRoute: AuthenticatedLapsRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
   AuthenticatedProfileRoute: AuthenticatedProfileRoute,
@@ -512,7 +573,9 @@ const rootRouteChildren: RootRouteChildren = {
   AdminLogsRoute: AdminLogsRoute,
   AdminSettingsRoute: AdminSettingsRoute,
   AdminUsersRoute: AdminUsersRoute,
+  DocsSplatRoute: DocsSplatRoute,
   AdminIndexRoute: AdminIndexRoute,
+  DocsIndexRoute: DocsIndexRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

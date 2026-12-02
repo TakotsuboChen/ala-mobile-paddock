@@ -1,6 +1,7 @@
 package controller
 
 import (
+	_ "embed"
 	"encoding/base64"
 	"net/http"
 	"strings"
@@ -15,11 +16,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const defaultPaddockSVGLogo = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#18181b"/>
-  <path d="M14 44L26 20h12l-6 12h12L30 44H14z" fill="#f97316"/>
-  <circle cx="47" cy="21" r="5" fill="#fb923c"/>
-</svg>`
+//go:embed camda_logo.svg
+var defaultPaddockSVGLogo string
 
 // ApiStatus handles GET /api/status (public NewAPI site status endpoint).
 func ApiStatus(pool *pgxpool.Pool) gin.HandlerFunc {
@@ -54,7 +52,11 @@ func ApiPublicLogo(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		raw, _ := model.GetConfig(c.Request.Context(), pool, "site_logo")
 		raw = strings.TrimSpace(raw)
-		c.Header("Cache-Control", "public, max-age=300")
+		if c.Query("v") != "" || c.Query("t") != "" {
+			c.Header("Cache-Control", "public, max-age=300")
+		} else {
+			c.Header("Cache-Control", "no-cache")
+		}
 		if raw == "" {
 			c.Data(http.StatusOK, "image/svg+xml; charset=utf-8", []byte(defaultPaddockSVGLogo))
 			return

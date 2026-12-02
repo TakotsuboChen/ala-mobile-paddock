@@ -82,6 +82,9 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 		api.GET("/status", controller.ApiStatus(pool))
 		api.GET("/public/logo", controller.ApiPublicLogo(pool))
 		api.GET("/public/overview", controller.ApiPublicOverview(pool))
+		api.GET("/public/docs", controller.ApiPublicDocsList(pool))
+		api.GET("/public/docs/assets/*filepath", controller.ApiPublicDocAssetGet(pool, garage))
+		api.GET("/public/docs/page/*path", controller.ApiPublicDocGet(pool))
 
 		api.POST("/user/login", controller.ApiAdminLogin(pool))
 		api.POST("/user/auth/refresh", controller.ApiAdminRefresh(pool))
@@ -134,6 +137,16 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 				paddock.POST("/oss/test", controller.ApiAdminOSSTest(pool))
 				paddock.POST("/oss/migrate", controller.ApiAdminOSSMigrateStart(pool, garage))
 				paddock.GET("/oss/migrate/status", controller.ApiAdminOSSMigrateStatus(pool))
+
+				paddock.GET("/docs", controller.ApiAdminDocsList(pool))
+				paddock.POST("/docs", controller.ApiAdminDocCreate(pool))
+				paddock.POST("/docs/reorder", controller.ApiAdminDocsReorder(pool))
+				paddock.GET("/docs/assets", controller.ApiAdminDocAssetsList(pool))
+				paddock.POST("/docs/assets", controller.ApiAdminDocAssetUpload(pool, garage))
+				paddock.DELETE("/docs/assets/:id", controller.ApiAdminDocAssetDelete(pool, garage))
+				paddock.GET("/docs/:id", controller.ApiAdminDocGet(pool))
+				paddock.PUT("/docs/:id", controller.ApiAdminDocUpdate(pool))
+				paddock.DELETE("/docs/:id", controller.ApiAdminDocDelete(pool))
 			}
 		}
 	}

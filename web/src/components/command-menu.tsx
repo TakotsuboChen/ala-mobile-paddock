@@ -1,6 +1,7 @@
 import { useNavigate } from '@tanstack/react-router'
 import {
   Activity,
+  BookOpen,
   Bot,
   Database,
   Flag,
@@ -33,6 +34,8 @@ export function CommandMenu() {
       { label: t('Overview'), to: '/dashboard/overview', icon: LayoutDashboard, group: '控制台' },
       { label: t('Drivers'), to: '/users', icon: Users, group: '控制台' },
       { label: t('Laps'), to: '/laps', icon: Flag, group: '控制台' },
+      { label: t('Docs'), to: '/docs-manage', icon: BookOpen, group: '控制台' },
+      { label: t('Public Docs'), to: '/docs', icon: BookOpen, group: '控制台' },
       { label: t('Logs'), to: '/logs', icon: ScrollText, group: '控制台' },
       { label: t('Site & Branding'), to: '/system-settings/site', icon: Settings, group: '系统设置' },
       { label: t('QQ Bot'), to: '/system-settings/qq-bot', icon: Bot, group: '系统设置' },

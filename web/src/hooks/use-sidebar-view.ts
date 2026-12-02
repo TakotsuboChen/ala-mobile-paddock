@@ -1,5 +1,6 @@
 import { useLocation } from '@tanstack/react-router'
 import {
+  BookOpen,
   Flag,
   LayoutDashboard,
   ScrollText,
@@ -45,6 +46,11 @@ export function useSidebarView(): ResolvedSidebarView {
             title: t('Laps'),
             url: '/laps',
             icon: Flag,
+          },
+          {
+            title: t('Docs'),
+            url: '/docs-manage',
+            icon: BookOpen,
           },
           {
             title: t('Logs'),

@@ -78,7 +78,7 @@ export function SettingsSitePage() {
     <SectionPageLayout>
       <SectionPageLayout.Title>站点与品牌</SectionPageLayout.Title>
       <SectionPageLayout.Description>
-        自定义控制台与首页标题、站点 Logo（最大 256KB，支持 PNG / JPG / WebP / SVG）。
+        自定义网页标题（品牌名称）与浏览器标签页 Favicon 图标（最大 256KB，支持 PNG / JPG / WebP / SVG）。
       </SectionPageLayout.Description>
       <SectionPageLayout.Content>
         <Card className='max-w-2xl'>
@@ -102,7 +102,7 @@ export function SettingsSitePage() {
                 <img
                   src={previewSrc}
                   alt='站点 Logo'
-                  className='bg-muted size-16 rounded-xl border object-cover'
+                  className='bg-muted h-16 min-w-16 max-w-52 rounded-xl border object-contain px-3 py-2'
                 />
                 <div className='flex flex-wrap gap-2'>
                   <Button variant='outline' size='sm' render={<label className='cursor-pointer' />}>

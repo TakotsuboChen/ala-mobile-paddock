@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import axios from 'axios'
-import { ArrowRight, Flag, Gauge, Sparkles, Trophy, Users } from 'lucide-react'
+import { ArrowRight, BookOpen, Flag, Gauge, Sparkles, Trophy, Users } from 'lucide-react'
 
 import { PublicLayout } from '@/components/layout'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -76,6 +76,10 @@ export function Home() {
                     <ArrowRight className='ms-2 size-4' />
                   </Button>
                 )}
+                <Button size='lg' variant='outline' render={<Link to='/docs' />}>
+                  <BookOpen className='me-2 size-4' />
+                  浏览文档
+                </Button>
               </div>
             </div>
 

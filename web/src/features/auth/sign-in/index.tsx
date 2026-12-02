@@ -1,11 +1,12 @@
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Loader2, LogIn } from 'lucide-react'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
+import { SystemBrand } from '@/components/layout'
 import { PasswordInput } from '@/components/password-input'
 import { Button } from '@/components/ui/button'
 import {
@@ -24,7 +25,6 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { Skeleton } from '@/components/ui/skeleton'
 import { loginAdmin } from '@/features/auth/api'
 import { useSystemConfig } from '@/hooks/use-system-config'
 
@@ -36,7 +36,7 @@ const signInSchema = z.object({
 export function SignIn() {
   const navigate = useNavigate()
   const search = useSearch({ strict: false }) as { redirect?: string }
-  const { systemName, logo, version, loading } = useSystemConfig()
+  const { version } = useSystemConfig()
   const [submitting, setSubmitting] = useState(false)
 
   const form = useForm<z.infer<typeof signInSchema>>({
@@ -70,27 +70,12 @@ export function SignIn() {
 
   return (
     <div className='relative grid min-h-svh max-w-none'>
-      <Link
+      <SystemBrand
         to='/'
-        className='absolute top-4 left-4 z-10 flex items-center gap-2 transition-opacity hover:opacity-80 sm:top-8 sm:left-8'
-      >
-        <div className='relative size-8'>
-          {loading ? (
-            <Skeleton className='absolute inset-0 rounded-full' />
-          ) : (
-            <img
-              src={logo}
-              alt={systemName}
-              className='size-8 rounded-full object-cover'
-            />
-          )}
-        </div>
-        {loading ? (
-          <Skeleton className='h-6 w-24' />
-        ) : (
-          <h1 className='text-xl font-medium'>{systemName}</h1>
-        )}
-      </Link>
+        syncDocumentTitle={false}
+        logoClassName='h-5 sm:h-6'
+        className='absolute top-4 left-4 z-10 sm:top-8 sm:left-8'
+      />
 
       <div className='container flex items-center justify-center pt-16 sm:pt-0'>
         <div className='mx-auto flex w-full flex-col justify-center space-y-2 px-4 py-8 sm:w-[460px] sm:p-8'>

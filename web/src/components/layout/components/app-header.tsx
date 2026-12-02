@@ -34,14 +34,17 @@ export function AppHeader({
   const { t } = useTranslation()
   const pathname = useLocation({ select: (l) => l.pathname })
 
-  const mappedLinks = navLinks.map((link) => ({
-    ...link,
-    title: t(link.title),
-    isActive:
-      link.href === '/'
-        ? pathname === '/'
-        : pathname.startsWith(link.href.split('/').slice(0, 2).join('/')),
-  }))
+  const mappedLinks = navLinks.map((link) => {
+    const prefix = link.href.split('/').slice(0, 2).join('/')
+    return {
+      ...link,
+      title: t(link.title),
+      isActive:
+        link.href === '/'
+          ? pathname === '/'
+          : pathname === prefix || pathname.startsWith(`${prefix}/`),
+    }
+  })
 
   return (
     <Header>

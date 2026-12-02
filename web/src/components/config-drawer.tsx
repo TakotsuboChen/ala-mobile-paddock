@@ -49,7 +49,11 @@ import {
   SheetTrigger,
 } from '@/components/ui/sheet'
 import { useDirection } from '@/context/direction-provider'
-import { type Collapsible, useLayout } from '@/context/layout-provider'
+import {
+  type Collapsible,
+  useLayout,
+  useOptionalLayout,
+} from '@/context/layout-provider'
 import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useTheme } from '@/context/theme-provider'
 import {
@@ -63,23 +67,23 @@ import {
 } from '@/lib/theme-customization'
 import { cn } from '@/lib/utils'
 
-import { useSidebar } from './ui/sidebar'
+import { useOptionalSidebar, useSidebar } from './ui/sidebar'
 
 const Item = RadioPrimitive.Root
 
 export function ConfigDrawer() {
   const { t } = useTranslation()
-  const { setOpen } = useSidebar()
+  const sidebar = useOptionalSidebar()
+  const layout = useOptionalLayout()
   const { resetDir } = useDirection()
   const { resetTheme } = useTheme()
-  const { resetLayout } = useLayout()
   const { resetCustomization } = useThemeCustomization()
 
   const handleReset = () => {
-    setOpen(true)
+    sidebar?.setOpen(true)
+    layout?.resetLayout()
     resetDir()
     resetTheme()
-    resetLayout()
     resetCustomization()
   }
 
@@ -111,8 +115,8 @@ export function ConfigDrawer() {
           <FontConfig />
           <RadiusConfig />
           <ScaleConfig />
-          <SidebarConfig />
-          <LayoutConfig />
+          {layout ? <SidebarConfig /> : null}
+          {sidebar && layout ? <LayoutConfig /> : null}
           <ContentLayoutConfig />
           <DirConfig />
         </div>
