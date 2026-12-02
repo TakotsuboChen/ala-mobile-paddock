@@ -8,9 +8,13 @@
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
-## [Unreleased] - 2026-11-29（随 2.0.0 上线补丁，保持版本号 2.0.0）
+## [Unreleased] - 2026-12-02（随 2.0.0 上线补丁，保持版本号 2.0.0）
 
 ### Added
+- **层级公共文档中心与后台 Markdown 编辑器**（`0015_docs.sql`–`0017_docs_hierarchy.sql`、`model/doc*.go`、`service/doc_storage.go`、`controller/docs.go`、`web/src/features/docs/`、`web/src/routes/docs/`、`web/src/routes/_authenticated/docs-manage.tsx`）：
+  - 公共访客端 `/docs` 与 `/docs/*` 多级路径路由，提供纯文件夹展开、树状目录筛选、左侧抽屉移动端目录、右侧/悬浮本页目录、回顶按钮及 `.md` 导出；独立标签页标题为 `<站点名> 文档中心`。
+  - 后台管理端 `/docs-manage`（与访客端完全隔离）提供 Tiptap 所见即所得与源码双模编辑（支持表格、KaTeX 数学公式、Mermaid 图表与代码高亮）、吸顶工具栏（含快捷保存）、实时大纲导航、同级排序、非空删除保护（`409`）与 S3/OSS 图床媒体管理。
+- **CAMDA 纯矢量品牌字标与自适应 Favicon**（`controller/camda_logo.svg`、`controller/admin_auth.go`、`web/src/components/layout/components/camda-wordmark-logo.tsx`、`web/src/hooks/use-system-config.ts`）：以紧裁切纯 SVG `<path>` 轮廓替代原 `@font-face` `<text>` 实现并适配浅/深色模式，精简页签标题为站点品牌名，并修复加载态图标竞态覆写问题。
 - **Ala Mobile 8.1.0（`200151`）与 20 条官方赛道支持**（`constant/paddock.go`、`web/src/features/{home,dashboard,laps}/`）：新增 `16–19` 四条赛道（滨海湾市街赛道、阿尔伯特公园赛道（新）、加泰罗尼亚赛道（新）、迈阿密国际赛道）并重命名旧版 `0`/`4` 赛道展示名，管理端补录版本默认切为 `200151`。
 
 ### Fixed

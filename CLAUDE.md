@@ -22,7 +22,9 @@
 ## 仓库核心不变量（改前必读）
 
 - **静态预压缩防二次 gzip**：`router/main.go` 中 `gzip.Gzip(...)` 必须放在 `r.NoRoute` 链内并以 `!serveFS.Exists("/", c.Request.URL.Path)` 为守卫（对齐 NewAPI `web-router.go`）。禁止用全局 `r.Use(gzip.Gzip(...))` 包裹 `ServeFrontendFiles`，否则预压缩静态资源会被二次压缩导致浏览器 `ERR_CONTENT_DECODING_FAILED`。
-- **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，禁止改动已应用编号，新迁移只可追加 `0015+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
+- **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，`0014`–`0017` 为已上线 2.0.0 迁移；**禁止改动任何已应用编号**，新迁移只可追加 `0018+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
+- **公共文档中心与后台编辑隔离**：`/docs` 与 `/docs/*` 为纯访客树状只读门户（禁止塞入编辑 UI 或后台接口调用），管理员编辑与附件上传（经 `service/doc_storage.go` 存 Garage/OSS）统一在 `/docs-manage`；纯文件夹 `node_type='folder'` 不可跳转且删非空节点触发 `ON DELETE RESTRICT` 返回 `409`；改动公共路由须保持 `spa_docs_route_test.go` 通过。
+- **品牌字标与 Favicon 纯矢量红线**：`CamdaWordmarkLogo` 与 `controller/camda_logo.svg` 必须保持零 `@font-face` 的纯 SVG `<path>` 轮廓（禁止退回 `<text>` + WOFF2/异步 CSS，否则 Chromium/Edge Favicon 0ms 抓帧因 FOIT 变空白且页内字标偶发回退系统字体）；`web/index.html` 默认 `?v=<sha256[:8]>` 须对齐 `/api/status` 返回值，`useSystemConfig` 仅在 `status?.logo` 就绪且变化时替换 `<link rel="icon">` 节点，避免加载态降级覆写为裸 `/api/public/logo`。
 - **单一事实源与迁移行为一致性**：
   - 排行榜积分 CTE、加成公式、辅助中文展示（`"single"`=`"单踏板"`）与零辅助三要素判据（`pedal_linear && tc_off && abs_off`）均收口于 `model/score.go`；`/v1/driver` 的 `record_count` / `record_rank` 必须统计全版本 `records(kind='version')` 组合数，不可按 `latestVer` 过滤。
   - QQ / Telegram Bot 共享规则引擎与内置动作元数据（`action_metas`）在 `service/bot_core.go`，`configs.bot_message_rules` 只要键存在即视作用户数据、永不回落预设。
