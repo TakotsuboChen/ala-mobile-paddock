@@ -240,6 +240,8 @@ func ApiAdminUsersList(pool *pgxpool.Pool) gin.HandlerFunc {
 			SELECT
 				u.id, u.reg_seq, u.username, u.member_openid, u.telegram_id, u.telegram_username,
 				u.avatar_key, u.avatar_version, u.hidden_missing_at, u.created_at,
+				u.is_livery_moderator, u.livery_ban_until, u.livery_banned, u.paddock_banned, u.livery_ban_reason,
+				u.feedback_ban_until, u.feedback_banned, u.feedback_ban_reason,
 				COALESCE((SELECT COUNT(*) FROM laps l WHERE l.user_id = u.id), 0)::int AS lap_count,
 				COALESCE((SELECT COUNT(*) FROM best_laps b WHERE b.user_id = u.id), 0)::int AS best_count
 			FROM users u
@@ -260,46 +262,86 @@ func ApiAdminUsersList(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		type adminUserRow struct {
-			ID               string  `json:"id"`
-			RegSeq           int64   `json:"reg_seq"`
-			Username         string  `json:"username"`
-			MemberOpenID     *string `json:"member_openid"`
-			TelegramID       *int64  `json:"telegram_id"`
-			TelegramUsername *string `json:"telegram_username"`
-			HasAvatar        bool    `json:"has_avatar"`
-			AvatarURL        string  `json:"avatar_url"`
-			HiddenMissing    bool    `json:"hidden_missing"`
-			CreatedAt        string  `json:"created_at"`
-			LapCount         int     `json:"lap_count"`
-			BestCount        int     `json:"best_count"`
+			ID                 string  `json:"id"`
+			RegSeq             int64   `json:"reg_seq"`
+			Username           string  `json:"username"`
+			MemberOpenID       *string `json:"member_openid"`
+			TelegramID         *int64  `json:"telegram_id"`
+			TelegramUsername   *string `json:"telegram_username"`
+			HasAvatar          bool    `json:"has_avatar"`
+			AvatarURL          string  `json:"avatar_url"`
+			HiddenMissing      bool    `json:"hidden_missing"`
+			IsLiveryModerator  bool    `json:"is_livery_moderator"`
+			LiveryBanStatus    string  `json:"livery_ban_status"`
+			LiveryBanUntil     *string `json:"livery_ban_until"`
+			LiveryBanned       bool    `json:"livery_banned"`
+			PaddockBanned      bool    `json:"paddock_banned"`
+			LiveryBanReason    string  `json:"livery_ban_reason"`
+			FeedbackBanStatus  string  `json:"feedback_ban_status"`
+			FeedbackBanUntil   *string `json:"feedback_ban_until"`
+			FeedbackBanned     bool    `json:"feedback_banned"`
+			FeedbackBanReason  string  `json:"feedback_ban_reason"`
+			CreatedAt          string  `json:"created_at"`
+			LapCount           int     `json:"lap_count"`
+			BestCount          int     `json:"best_count"`
 		}
 		items := make([]adminUserRow, 0, limit)
+		now := time.Now()
 		for rows.Next() {
 			var uid uuid.UUID
 			var regSeq, avatarVer int64
-			var uname string
+			var uname, banReason, fbReason string
 			var openid, tgUN, akey *string
 			var tgID *int64
-			var hiddenAt *time.Time
+			var hiddenAt, banUntil, fbUntil *time.Time
+			var isMod, livBanned, padBanned, fbBanned bool
 			var createdAt time.Time
 			var lapCnt, bestCnt int
-			if err := rows.Scan(&uid, &regSeq, &uname, &openid, &tgID, &tgUN, &akey, &avatarVer, &hiddenAt, &createdAt, &lapCnt, &bestCnt); err != nil {
+			if err := rows.Scan(
+				&uid, &regSeq, &uname, &openid, &tgID, &tgUN,
+				&akey, &avatarVer, &hiddenAt, &createdAt,
+				&isMod, &banUntil, &livBanned, &padBanned, &banReason,
+				&fbUntil, &fbBanned, &fbReason,
+				&lapCnt, &bestCnt,
+			); err != nil {
 				common.ApiError(c, http.StatusInternalServerError, "解析用户行失败")
 				return
 			}
+			banStatus, _, _ := model.FormatCooldownSummary(padBanned, livBanned, banUntil, banReason, now)
+			var banUntilStr *string
+			if banUntil != nil {
+				s := common.FormatBeijing(*banUntil)
+				banUntilStr = &s
+			}
+			fbBanStatus, _, _ := model.FormatFeedbackBanSummary(padBanned, fbBanned, fbUntil, fbReason, now)
+			var fbUntilStr *string
+			if fbUntil != nil {
+				s := common.FormatBeijing(*fbUntil)
+				fbUntilStr = &s
+			}
 			items = append(items, adminUserRow{
-				ID:               uid.String(),
-				RegSeq:           regSeq,
-				Username:         uname,
-				MemberOpenID:     openid,
-				TelegramID:       tgID,
-				TelegramUsername: tgUN,
-				HasAvatar:        akey != nil && *akey != "",
-				AvatarURL:        model.AvatarURL(uid, akey, avatarVer, ossBase),
-				HiddenMissing:    hiddenAt != nil,
-				CreatedAt:        common.FormatBeijing(createdAt),
-				LapCount:         lapCnt,
-				BestCount:        bestCnt,
+				ID:                 uid.String(),
+				RegSeq:             regSeq,
+				Username:           uname,
+				MemberOpenID:       openid,
+				TelegramID:         tgID,
+				TelegramUsername:   tgUN,
+				HasAvatar:          akey != nil && *akey != "",
+				AvatarURL:          model.AvatarURL(uid, akey, avatarVer, ossBase),
+				HiddenMissing:      hiddenAt != nil,
+				IsLiveryModerator:  isMod,
+				LiveryBanStatus:    banStatus,
+				LiveryBanUntil:     banUntilStr,
+				LiveryBanned:       livBanned,
+				PaddockBanned:      padBanned,
+				LiveryBanReason:    banReason,
+				FeedbackBanStatus:  fbBanStatus,
+				FeedbackBanUntil:   fbUntilStr,
+				FeedbackBanned:     fbBanned,
+				FeedbackBanReason:  fbReason,
+				CreatedAt:          common.FormatBeijing(createdAt),
+				LapCount:           lapCnt,
+				BestCount:          bestCnt,
 			})
 		}
 
@@ -925,9 +967,9 @@ func ApiAdminSettingsSiteGet(pool *pgxpool.Pool) gin.HandlerFunc {
 func ApiAdminSettingsSiteUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req struct {
-			SiteTitle  string `json:"site_title"`
-			SiteLogo   string `json:"site_logo"`   // optional data URL or base64 or SVG
-			ClearLogo  bool   `json:"clear_logo"`
+			SiteTitle string `json:"site_title"`
+			SiteLogo  string `json:"site_logo"` // optional data URL or base64 or SVG
+			ClearLogo bool   `json:"clear_logo"`
 		}
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
 			common.ApiError(c, http.StatusBadRequest, "参数无效")
@@ -1211,14 +1253,14 @@ func ApiAdminSettingsOSSGet(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		ossCfg, migrated, _ := service.LoadOSSConfig(ctx, pool)
 		common.ApiSuccess(c, gin.H{
-			"oss_endpoint":      cfgs["oss_endpoint"],
-			"oss_bucket":        cfgs["oss_bucket"],
-			"oss_region":        cfgs["oss_region"],
-			"oss_key_id":        cfgs["oss_key_id"],
+			"oss_endpoint":       cfgs["oss_endpoint"],
+			"oss_bucket":         cfgs["oss_bucket"],
+			"oss_region":         cfgs["oss_region"],
+			"oss_key_id":         cfgs["oss_key_id"],
 			"oss_key_secret_set": strings.TrimSpace(cfgs["oss_key_secret"]) != "",
-			"oss_public_base":   cfgs["oss_public_base"],
-			"effective_base":    ossCfg.EffectivePublicBase(),
-			"oss_migrated":      migrated,
+			"oss_public_base":    cfgs["oss_public_base"],
+			"effective_base":     ossCfg.EffectivePublicBase(),
+			"oss_migrated":       migrated,
 		})
 	}
 }
@@ -1319,16 +1361,16 @@ func ApiSystemInfo(pool *pgxpool.Pool, garage *service.GarageConfig) gin.Handler
 		ossCfg, migrated, _ := service.LoadOSSConfig(ctx, pool)
 
 		common.ApiSuccess(c, gin.H{
-			"version":         constant.Version,
-			"go_version":      runtime.Version(),
-			"uptime_seconds":  int64(time.Since(processStartTime).Seconds()),
-			"postgres_ok":     dbOK,
-			"garage_ready":    garage != nil,
-			"oss_configured":  ossCfg != nil,
-			"oss_migrated":    migrated,
-			"users_count":     usersCnt,
-			"laps_count":      lapsCnt,
-			"app_logs_count":  logsCnt,
+			"version":        constant.Version,
+			"go_version":     runtime.Version(),
+			"uptime_seconds": int64(time.Since(processStartTime).Seconds()),
+			"postgres_ok":    dbOK,
+			"garage_ready":   garage != nil,
+			"oss_configured": ossCfg != nil,
+			"oss_migrated":   migrated,
+			"users_count":    usersCnt,
+			"laps_count":     lapsCnt,
+			"app_logs_count": logsCnt,
 		})
 	}
 }

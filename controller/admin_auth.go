@@ -34,15 +34,15 @@ func ApiStatus(pool *pgxpool.Pool) gin.HandlerFunc {
 			logoURL = "/api/public/logo?v=" + common.SHA256HexString(cfgs["site_logo"])[:8]
 		}
 		common.ApiSuccess(c, gin.H{
-			"system_name":                      title,
-			"logo":                             logoURL,
-			"version":                          constant.Version,
-			"password_login_enabled":           true,
-			"password_register_enabled":        false,
+			"system_name":                       title,
+			"logo":                              logoURL,
+			"version":                           constant.Version,
+			"password_login_enabled":            true,
+			"password_register_enabled":         false,
 			"password_login_encryption_enabled": false,
-			"footer_html":                      "",
-			"tracks":                           constant.TrackNames,
-			"versions":                         constant.KnownVersions,
+			"footer_html":                       "",
+			"tracks":                            constant.TrackNames,
+			"versions":                          constant.KnownVersions,
 		})
 	}
 }

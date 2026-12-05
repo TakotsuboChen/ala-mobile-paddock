@@ -3,6 +3,7 @@ import {
   BookOpen,
   Flag,
   LayoutDashboard,
+  Paintbrush,
   ScrollText,
   Settings,
   ShieldCheck,
@@ -46,6 +47,11 @@ export function useSidebarView(): ResolvedSidebarView {
             title: t('Laps'),
             url: '/laps',
             icon: Flag,
+          },
+          {
+            title: t('Liveries'),
+            url: '/liveries-manage',
+            icon: Paintbrush,
           },
           {
             title: t('Docs'),

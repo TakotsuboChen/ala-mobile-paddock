@@ -646,23 +646,23 @@ func MobileDriverDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		defer rows.Close()
 
 		type driverLap struct {
-			LapID       string          `json:"lap_id"`
-			GPIndex     int16           `json:"gp_index"`
-			TrackName   string          `json:"track_name"`
-			VersionCode int32           `json:"version_code"`
-			VersionName string          `json:"version_name"`
-			LapMs       int32           `json:"lap_ms"`
-			LapDisplay  string          `json:"lap_display"`
-			PersonalBest bool           `json:"personal_best"`
-			Hidden      bool            `json:"hidden"`
-			Pedal       string          `json:"pedal"`
-			TC          string          `json:"tc"`
-			ABS         string          `json:"abs"`
-			ZeroAssist  bool            `json:"zero_assist"`
-			Created     string          `json:"created"`
-			CarID       *int16          `json:"car_id"`
-			CarEra      *int16          `json:"car_era"`
-			Setup       *model.CarSetup `json:"setup"`
+			LapID        string          `json:"lap_id"`
+			GPIndex      int16           `json:"gp_index"`
+			TrackName    string          `json:"track_name"`
+			VersionCode  int32           `json:"version_code"`
+			VersionName  string          `json:"version_name"`
+			LapMs        int32           `json:"lap_ms"`
+			LapDisplay   string          `json:"lap_display"`
+			PersonalBest bool            `json:"personal_best"`
+			Hidden       bool            `json:"hidden"`
+			Pedal        string          `json:"pedal"`
+			TC           string          `json:"tc"`
+			ABS          string          `json:"abs"`
+			ZeroAssist   bool            `json:"zero_assist"`
+			Created      string          `json:"created"`
+			CarID        *int16          `json:"car_id"`
+			CarEra       *int16          `json:"car_era"`
+			Setup        *model.CarSetup `json:"setup"`
 		}
 
 		entries := make([]driverLap, 0, limit)

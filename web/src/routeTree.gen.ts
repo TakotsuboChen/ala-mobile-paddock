@@ -14,6 +14,7 @@ import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/
 import { Route as SignInRouteImport } from './routes/sign-in'
 import { Route as AuthenticatedDocsManageRouteImport } from './routes/_authenticated/docs-manage'
 import { Route as AuthenticatedLapsRouteImport } from './routes/_authenticated/laps'
+import { Route as AuthenticatedLiveriesManageRouteImport } from './routes/_authenticated/liveries-manage'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
 import { Route as AuthenticatedProfileRouteImport } from './routes/_authenticated/profile'
 import { Route as AuthenticatedSecurityRouteImport } from './routes/_authenticated/security'
@@ -59,6 +60,12 @@ const AuthenticatedLapsRoute = AuthenticatedLapsRouteImport.update({
   path: '/laps',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedLiveriesManageRoute =
+  AuthenticatedLiveriesManageRouteImport.update({
+    id: '/liveries-manage',
+    path: '/liveries-manage',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedLogsRoute = AuthenticatedLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
@@ -173,6 +180,7 @@ export interface FileRoutesByFullPath {
   '/sign-in': typeof SignInRoute
   '/docs-manage': typeof AuthenticatedDocsManageRoute
   '/laps': typeof AuthenticatedLapsRoute
+  '/liveries-manage': typeof AuthenticatedLiveriesManageRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/profile': typeof AuthenticatedProfileRoute
   '/security': typeof AuthenticatedSecurityRoute
@@ -199,6 +207,7 @@ export interface FileRoutesByTo {
   '/sign-in': typeof SignInRoute
   '/docs-manage': typeof AuthenticatedDocsManageRoute
   '/laps': typeof AuthenticatedLapsRoute
+  '/liveries-manage': typeof AuthenticatedLiveriesManageRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/profile': typeof AuthenticatedProfileRoute
   '/security': typeof AuthenticatedSecurityRoute
@@ -227,6 +236,7 @@ export interface FileRoutesById {
   '/sign-in': typeof SignInRoute
   '/_authenticated/docs-manage': typeof AuthenticatedDocsManageRoute
   '/_authenticated/laps': typeof AuthenticatedLapsRoute
+  '/_authenticated/liveries-manage': typeof AuthenticatedLiveriesManageRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
   '/_authenticated/profile': typeof AuthenticatedProfileRoute
   '/_authenticated/security': typeof AuthenticatedSecurityRoute
@@ -255,6 +265,7 @@ export interface FileRouteTypes {
     | '/sign-in'
     | '/docs-manage'
     | '/laps'
+    | '/liveries-manage'
     | '/logs'
     | '/profile'
     | '/security'
@@ -281,6 +292,7 @@ export interface FileRouteTypes {
     | '/sign-in'
     | '/docs-manage'
     | '/laps'
+    | '/liveries-manage'
     | '/logs'
     | '/profile'
     | '/security'
@@ -308,6 +320,7 @@ export interface FileRouteTypes {
     | '/sign-in'
     | '/_authenticated/docs-manage'
     | '/_authenticated/laps'
+    | '/_authenticated/liveries-manage'
     | '/_authenticated/logs'
     | '/_authenticated/profile'
     | '/_authenticated/security'
@@ -379,6 +392,13 @@ declare module '@tanstack/react-router' {
       path: '/laps'
       fullPath: '/laps'
       preLoaderRoute: typeof AuthenticatedLapsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/liveries-manage': {
+      id: '/_authenticated/liveries-manage'
+      path: '/liveries-manage'
+      fullPath: '/liveries-manage'
+      preLoaderRoute: typeof AuthenticatedLiveriesManageRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/logs': {
@@ -527,6 +547,7 @@ declare module '@tanstack/react-router' {
 interface AuthenticatedRouteRouteChildren {
   AuthenticatedDocsManageRoute: typeof AuthenticatedDocsManageRoute
   AuthenticatedLapsRoute: typeof AuthenticatedLapsRoute
+  AuthenticatedLiveriesManageRoute: typeof AuthenticatedLiveriesManageRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
   AuthenticatedProfileRoute: typeof AuthenticatedProfileRoute
   AuthenticatedSecurityRoute: typeof AuthenticatedSecurityRoute
@@ -544,6 +565,7 @@ interface AuthenticatedRouteRouteChildren {
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDocsManageRoute: AuthenticatedDocsManageRoute,
   AuthenticatedLapsRoute: AuthenticatedLapsRoute,
+  AuthenticatedLiveriesManageRoute: AuthenticatedLiveriesManageRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
   AuthenticatedProfileRoute: AuthenticatedProfileRoute,
   AuthenticatedSecurityRoute: AuthenticatedSecurityRoute,

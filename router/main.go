@@ -65,6 +65,45 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			authed.PUT("/me/username", controller.MobileUsernameUpdate(pool))
 			authed.POST("/me/hide-missing", controller.MobileHideMissing(pool))
 			authed.POST("/laps", controller.MobileLapsPost(pool))
+
+			// 涂装系统移动端接口
+			authed.GET("/liveries/catalog", controller.MobileLiveryCatalog(pool))
+			authed.GET("/liveries/market", controller.MobileLiveryMarket(pool))
+			authed.GET("/liveries/packs/:id", controller.MobileLiveryPackDetail(pool))
+			authed.POST("/liveries/packs/:id/download", controller.MobileLiveryPackDownload(pool))
+			authed.POST("/liveries/packs/:id/feedback", controller.MobileLiveryPackFeedbackPost(pool))
+			authed.GET("/liveries/my/feedbacks", controller.MobileLiveryMyFeedbacks(pool))
+			authed.GET("/liveries/match-real", controller.MobileLiveryMatchReal(pool))
+			authed.POST("/liveries/downloads/check-updates", controller.MobileLiveryCheckUpdates(pool))
+			authed.GET("/liveries/blobs/:item_id/:version", controller.MobileLiveryBlobGet(pool, garage))
+
+			authed.POST("/liveries/submissions", controller.MobileLiveryCreateOrUpdateDraft(pool, garage))
+			authed.POST("/liveries/submissions/:id/begin-edit", controller.MobileLiveryBeginDraftEdit(pool, garage))
+			authed.POST("/liveries/submissions/:id/commit-edit", controller.MobileLiveryCommitDraftEdit(pool, garage))
+			authed.POST("/liveries/submissions/:id/revert-edit", controller.MobileLiveryRevertDraftEdit(pool, garage))
+			authed.POST("/liveries/submissions/:id/files", controller.MobileLiveryUploadSlotFile(pool, garage))
+			authed.PATCH("/liveries/submissions/:id/files/:slot_key", controller.MobileLiveryUpdateSlotFlags(pool, garage))
+			authed.DELETE("/liveries/submissions/:id/files/:slot_key", controller.MobileLiveryDeleteSlotFile(pool, garage))
+			authed.POST("/liveries/submissions/:id/submit", controller.MobileLiverySubmitDraft(pool, garage))
+			authed.POST("/liveries/submissions/:id/reopen", controller.MobileLiveryReopenSubmission(pool))
+			authed.POST("/liveries/submissions/:id/proofs", controller.MobileLiveryUploadProofImage(pool, garage))
+			authed.DELETE("/liveries/submissions/:id/proofs/:proof_id", controller.MobileLiveryDeleteProofImage(pool, garage))
+			authed.GET("/liveries/submissions/:id/proofs/:proof_id", controller.MobileLiverySubmissionProofGet(pool, garage))
+			authed.GET("/liveries/my/submissions", controller.MobileLiveryMySubmissions(pool, garage))
+			authed.DELETE("/liveries/submissions/:id", controller.MobileLiveryDeleteSubmission(pool, garage))
+			authed.GET("/liveries/submissions/:id/preview/:slot_key", controller.MobileLiverySubmissionPreviewGet(pool, garage))
+			authed.POST("/liveries/author/feedbacks/:id/handle", controller.MobileLiveryAuthorFeedbackHandle(pool))
+
+			authed.GET("/liveries/mod/submissions", controller.MobileLiveryModQueue(pool))
+			authed.POST("/liveries/mod/submissions/:id/claim", controller.MobileLiveryModClaim(pool))
+			authed.POST("/liveries/mod/submissions/:id/unclaim", controller.MobileLiveryModUnclaim(pool))
+			authed.GET("/liveries/mod/submissions/:id/trial-manifest", controller.MobileLiveryModTrialManifest(pool))
+			authed.GET("/liveries/mod/submissions/:id/trial-blob/:slot_key", controller.MobileLiveryModTrialBlob(pool, garage))
+			authed.POST("/liveries/mod/submissions/:id/decide", controller.MobileLiveryModDecide(pool, garage))
+			authed.POST("/liveries/mod/packs/:id/feedback-author", controller.MobileLiveryModPackFeedbackAuthor(pool))
+			authed.POST("/liveries/mod/packs/:id/ruling", controller.MobileLiveryModPackRuling(pool, garage))
+			authed.GET("/liveries/mod/feedbacks", controller.MobileLiveryModFeedbacks(pool))
+			authed.POST("/liveries/mod/feedbacks/:id/handle", controller.MobileLiveryModFeedbackHandle(pool, garage))
 		}
 	}
 
@@ -85,6 +124,7 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 		api.GET("/public/docs", controller.ApiPublicDocsList(pool))
 		api.GET("/public/docs/assets/*filepath", controller.ApiPublicDocAssetGet(pool, garage))
 		api.GET("/public/docs/page/*path", controller.ApiPublicDocGet(pool))
+		api.GET("/public/liveries/previews/*filepath", controller.ApiPublicLiveryPreviewGet(pool, garage))
 
 		api.POST("/user/login", controller.ApiAdminLogin(pool))
 		api.POST("/user/auth/refresh", controller.ApiAdminRefresh(pool))
@@ -105,6 +145,8 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			{
 				paddock.GET("/users", controller.ApiAdminUsersList(pool))
 				paddock.PUT("/users/:id/username", controller.ApiAdminUserRename(pool))
+				paddock.PUT("/users/:id/livery-role", controller.ApiAdminUserSetLiveryModerator(pool))
+				paddock.PUT("/users/:id/moderation", controller.ApiAdminUserModeration(pool))
 				paddock.POST("/users/:id/reset-password", controller.ApiAdminUserResetPassword(pool))
 				paddock.POST("/users/:id/reset-code", controller.ApiAdminUserGenerateResetCode(pool))
 				paddock.DELETE("/users/:id", controller.ApiAdminUserDelete(pool))
@@ -147,6 +189,20 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 				paddock.GET("/docs/:id", controller.ApiAdminDocGet(pool))
 				paddock.PUT("/docs/:id", controller.ApiAdminDocUpdate(pool))
 				paddock.DELETE("/docs/:id", controller.ApiAdminDocDelete(pool))
+
+				paddock.GET("/liveries/packs", controller.ApiAdminLiveriesPacksList(pool))
+				paddock.GET("/liveries/packs/:id", controller.ApiAdminLiveryPackDetail(pool))
+				paddock.DELETE("/liveries/packs/:id", controller.ApiAdminLiveryPackDelete(pool, garage))
+				paddock.DELETE("/liveries/packs/:id/items/:item_id", controller.ApiAdminLiveryPackItemDelete(pool, garage))
+				paddock.GET("/liveries/submissions", controller.ApiAdminLiveriesSubmissionsList(pool))
+				paddock.GET("/liveries/submissions/:id/preview/:slot_key", controller.ApiAdminLiverySubmissionPreview(pool, garage))
+				paddock.GET("/liveries/submissions/:id/proofs/:proof_id", controller.ApiAdminLiverySubmissionProof(pool, garage))
+				paddock.POST("/liveries/submissions/:id/decide", controller.ApiAdminLiverySubmissionDecide(pool, garage))
+				paddock.GET("/liveries/feedbacks", controller.ApiAdminLiveryFeedbacksList(pool))
+				paddock.POST("/liveries/feedbacks/:id/handle", controller.ApiAdminLiveryFeedbackHandle(pool, garage))
+				paddock.GET("/liveries/catalog", controller.ApiAdminLiveryCatalogList(pool))
+				paddock.POST("/liveries/catalog", controller.ApiAdminLiveryCatalogCreate(pool))
+				paddock.DELETE("/liveries/catalog/:id", controller.ApiAdminLiveryCatalogDelete(pool))
 			}
 		}
 	}

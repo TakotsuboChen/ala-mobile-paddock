@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { KeyRound, Pencil, RefreshCw, Search, Trash2, UserCheck } from 'lucide-react'
+import { KeyRound, Pencil, RefreshCw, Search, ShieldAlert, ShieldCheck, Trash2, UserCheck } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
@@ -39,6 +39,16 @@ interface DriverUserRow {
   has_avatar: boolean
   avatar_url: string
   hidden_missing: boolean
+  is_livery_moderator: boolean
+  livery_ban_status: 'active' | 'cooldown' | 'livery_banned' | 'paddock_banned'
+  livery_ban_until: string | null
+  livery_banned: boolean
+  paddock_banned: boolean
+  livery_ban_reason: string
+  feedback_ban_status: 'active' | 'feedback_cooldown' | 'feedback_banned' | 'paddock_banned'
+  feedback_ban_until: string | null
+  feedback_banned: boolean
+  feedback_ban_reason: string
   created_at: string
   lap_count: number
   best_count: number
@@ -60,6 +70,11 @@ export function UsersPage() {
 
   const [deleteTarget, setDeleteTarget] = useState<DriverUserRow | null>(null)
   const [confirmName, setConfirmName] = useState('')
+
+  const [modTarget, setModTarget] = useState<DriverUserRow | null>(null)
+  const [modAction, setModAction] = useState('clear_livery_ban')
+  const [modDays, setModDays] = useState('3')
+  const [modReason, setModReason] = useState('')
 
   const { data, isLoading, isFetching, refetch } = useQuery<{
     items: DriverUserRow[]
@@ -123,6 +138,34 @@ export function UsersPage() {
       toast.success('车手已删除并完成相关榜单重算')
       setDeleteTarget(null)
       setConfirmName('')
+      void queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+    },
+  })
+
+  const toggleModeratorMutation = useMutation({
+    mutationFn: async (u: DriverUserRow) => {
+      await api.put(`/api/paddock/users/${u.id}/livery-role`, {
+        is_livery_moderator: !u.is_livery_moderator,
+      })
+      return !u.is_livery_moderator
+    },
+    onSuccess: (nextVal) => {
+      toast.success(nextVal ? '已设为涂装审核员' : '已取消涂装审核员权限')
+      void queryClient.invalidateQueries({ queryKey: ['admin-users'] })
+    },
+  })
+
+  const moderationMutation = useMutation({
+    mutationFn: async () => {
+      await api.put(`/api/paddock/users/${modTarget?.id}/moderation`, {
+        action: modAction,
+        days: Number(modDays) || 3,
+        reason: modReason,
+      })
+    },
+    onSuccess: () => {
+      toast.success('账号权限/处罚状态已更新')
+      setModTarget(null)
       void queryClient.invalidateQueries({ queryKey: ['admin-users'] })
     },
   })
@@ -225,8 +268,35 @@ export function UsersPage() {
                               </AvatarFallback>
                             </Avatar>
                             <div className='min-w-0'>
-                              <div className='flex items-center gap-1.5 font-medium'>
+                              <div className='flex flex-wrap items-center gap-1.5 font-medium'>
                                 <span>{u.username}</span>
+                                {u.is_livery_moderator ? (
+                                  <Badge variant='default' className='text-[10px]'>
+                                    涂装审核员
+                                  </Badge>
+                                ) : null}
+                                {u.paddock_banned ? (
+                                  <Badge variant='destructive' className='text-[10px]'>
+                                    全站封禁
+                                  </Badge>
+                                ) : u.livery_banned ? (
+                                  <Badge variant='destructive' className='text-[10px]'>
+                                    涂装永封
+                                  </Badge>
+                                ) : u.livery_ban_status === 'cooldown' ? (
+                                  <Badge variant='outline' className='border-amber-500 text-amber-600 text-[10px]'>
+                                    涂装冷却至 {u.livery_ban_until ?? ''}
+                                  </Badge>
+                                ) : null}
+                                {!u.paddock_banned && u.feedback_banned ? (
+                                  <Badge variant='destructive' className='text-[10px]'>
+                                    反馈永封
+                                  </Badge>
+                                ) : !u.paddock_banned && u.feedback_ban_status === 'feedback_cooldown' ? (
+                                  <Badge variant='outline' className='border-amber-500 text-amber-600 text-[10px]'>
+                                    反馈冷却至 {u.feedback_ban_until ?? ''}
+                                  </Badge>
+                                ) : null}
                                 {u.hidden_missing ? (
                                   <Badge variant='secondary' className='text-[10px]'>
                                     已启用缺失屏蔽
@@ -264,6 +334,42 @@ export function UsersPage() {
                         </TableCell>
                         <TableCell className='text-right'>
                           <div className='inline-flex items-center gap-1'>
+                            <Button
+                              variant='ghost'
+                              size='icon'
+                              title={u.is_livery_moderator ? '取消涂装审核员' : '设为涂装审核员'}
+                              onClick={() => toggleModeratorMutation.mutate(u)}
+                              disabled={toggleModeratorMutation.isPending}
+                            >
+                              <ShieldCheck
+                                className={`size-4 ${u.is_livery_moderator ? 'text-primary' : 'text-muted-foreground'}`}
+                              />
+                            </Button>
+                            <Button
+                              variant='ghost'
+                              size='icon'
+                              title='涂装处罚 / 解封管理'
+                              onClick={() => {
+                                setModTarget(u)
+                                setModAction(
+                                  u.paddock_banned ||
+                                    u.livery_banned ||
+                                    u.livery_ban_status === 'cooldown' ||
+                                    u.feedback_banned ||
+                                    u.feedback_ban_status === 'feedback_cooldown'
+                                    ? 'clear_all_bans'
+                                    : 'cooldown',
+                                )
+                                setModDays('3')
+                                setModReason(u.livery_ban_reason || u.feedback_ban_reason || '')
+                              }}
+                            >
+                              <ShieldAlert
+                                className={`size-4 ${
+                                  u.livery_ban_status !== 'active' || u.feedback_ban_status !== 'active' ? 'text-destructive' : ''
+                                }`}
+                              />
+                            </Button>
                             <Button
                               variant='ghost'
                               size='icon'
@@ -404,6 +510,72 @@ export function UsersPage() {
             >
               生成重置码
             </Button>
+          </div>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={!!modTarget}
+        onOpenChange={(open) => !open && setModTarget(null)}
+        title={`涂装与通行证处罚管理 · ${modTarget?.username}`}
+        description='可解除涂装冷却/封禁，解除全站封号，或对违规账号施加冷却/永久封禁（全站封号会踢出活跃登录会话）。'
+        footer={
+          <>
+            <Button variant='outline' onClick={() => setModTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant={modAction.includes('ban') || modAction === 'cooldown' ? 'destructive' : 'default'}
+              disabled={moderationMutation.isPending}
+              onClick={() => moderationMutation.mutate()}
+            >
+              确认执行
+            </Button>
+          </>
+        }
+      >
+        <div className='space-y-4 py-2'>
+          <div className='space-y-1.5'>
+            <Label>操作类型</Label>
+            <Select value={modAction} onValueChange={(v) => v && setModAction(v)}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value='clear_livery_ban'>仅解除涂装冷却 / 涂装永封</SelectItem>
+                <SelectItem value='clear_feedback_ban'>仅解除反馈冷却 / 反馈永封</SelectItem>
+                <SelectItem value='clear_all_bans'>解除全部封禁（含全站封号）</SelectItem>
+                <SelectItem value='cooldown'>施加涂装上传冷却</SelectItem>
+                <SelectItem value='livery_ban'>永久封禁涂装上传/审核权限</SelectItem>
+                <SelectItem value='feedback_cooldown'>施加反馈冷却期</SelectItem>
+                <SelectItem value='feedback_ban'>永久封禁文字反馈功能</SelectItem>
+                <SelectItem value='paddock_ban'>全站封号（禁止登录与所有围场功能）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {modAction === 'cooldown' || modAction === 'feedback_cooldown' ? (
+            <div className='space-y-1.5'>
+              <Label>冷却天数</Label>
+              <Select value={modDays} onValueChange={(v) => v && setModDays(v)}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='3'>3 天</SelectItem>
+                  <SelectItem value='7'>7 天</SelectItem>
+                  <SelectItem value='15'>15 天</SelectItem>
+                  <SelectItem value='30'>30 天</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          <div className='space-y-1.5'>
+            <Label>原因说明（解封可留空）</Label>
+            <Input
+              value={modReason}
+              onChange={(e) => setModReason(e.target.value)}
+              placeholder='例如：违规搬运他人涂装 / 申诉已解除'
+            />
           </div>
         </div>
       </Dialog>

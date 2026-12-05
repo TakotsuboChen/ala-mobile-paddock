@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
 	"github.com/TakotsuboChen/ala-mobile-paddock/constant"
+	"github.com/TakotsuboChen/ala-mobile-paddock/controller"
 	"github.com/TakotsuboChen/ala-mobile-paddock/model"
 	"github.com/TakotsuboChen/ala-mobile-paddock/router"
 	"github.com/TakotsuboChen/ala-mobile-paddock/service"
@@ -77,8 +79,34 @@ func main() {
 		common.SysInfo("storage", "Garage configured: endpoint=%s bucket=%s", garage.Endpoint, garage.Bucket)
 	}
 
+	if slices.Contains(os.Args[1:], "--resize-previews-256") {
+		resizeCtx, cancelResize := context.WithTimeout(context.Background(), 5*time.Minute)
+		err := service.ResizeExistingPreviewsTo256(resizeCtx, pool, garage)
+		cancelResize()
+		if err != nil {
+			common.SysError("livery-resize", "resize previews failed: %v", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	service.StartQQSender(pool)
 	service.StartTelegramSender(pool)
+
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				controller.ReleaseExpiredLiveryClaims(bgCtx, pool)
+			}
+		}
+	}()
 
 	r := router.SetupRouter(pool, garage, embeddedWebDist, "web/dist")
 	srv := &http.Server{
@@ -101,6 +129,7 @@ func main() {
 	<-sigCh
 
 	common.SysInfo("boot", "shutting down server cleanly...")
+	cancelBg()
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShut()
 	if err := srv.Shutdown(shutCtx); err != nil {

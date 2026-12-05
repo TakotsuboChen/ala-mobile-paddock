@@ -38,14 +38,25 @@ func MobileBearerAuth(pool *pgxpool.Pool) gin.HandlerFunc {
 		var uid uuid.UUID
 		var username string
 		var regSeq int64
+		var paddockBanned bool
+		var banReason string
 		err := pool.QueryRow(c.Request.Context(), `
-			SELECT u.id, u.username, u.reg_seq
+			SELECT u.id, u.username, u.reg_seq, u.paddock_banned, u.livery_ban_reason
 			FROM sessions s
 			JOIN users u ON u.id = s.user_id
 			WHERE s.token_hash = $1 AND s.expires_at > now()
-		`, tokenHash).Scan(&uid, &username, &regSeq)
+		`, tokenHash).Scan(&uid, &username, &regSeq, &paddockBanned, &banReason)
 		if err != nil {
 			common.MobileError(c, http.StatusUnauthorized, "登录已过期，请重新登录")
+			c.Abort()
+			return
+		}
+		if paddockBanned {
+			msg := "账号已被全站封禁"
+			if strings.TrimSpace(banReason) != "" {
+				msg += "：" + strings.TrimSpace(banReason)
+			}
+			common.MobileError(c, http.StatusForbidden, msg)
 			c.Abort()
 			return
 		}

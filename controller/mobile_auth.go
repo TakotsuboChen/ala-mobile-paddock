@@ -153,14 +153,15 @@ func MobileLogin(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		ctx := c.Request.Context()
-		var uidStr, passHash string
+		var uidStr, passHash, banReason string
 		var regSeq int64
 		var avatarKey *string
+		var paddockBanned bool
 		err := pool.QueryRow(ctx, `
-			SELECT id::text, pass_hash, reg_seq, avatar_key
+			SELECT id::text, pass_hash, reg_seq, avatar_key, paddock_banned, livery_ban_reason
 			FROM users
 			WHERE username = $1
-		`, username).Scan(&uidStr, &passHash, &regSeq, &avatarKey)
+		`, username).Scan(&uidStr, &passHash, &regSeq, &avatarKey, &paddockBanned, &banReason)
 		if err != nil {
 			common.MobileError(c, http.StatusUnauthorized, "用户名或密码错误")
 			return
@@ -168,6 +169,14 @@ func MobileLogin(pool *pgxpool.Pool) gin.HandlerFunc {
 		ok, err := common.VerifyPassword(req.Password, passHash)
 		if err != nil || !ok {
 			common.MobileError(c, http.StatusUnauthorized, "用户名或密码错误")
+			return
+		}
+		if paddockBanned {
+			msg := "账号已被全站封禁"
+			if strings.TrimSpace(banReason) != "" {
+				msg += "：" + strings.TrimSpace(banReason)
+			}
+			common.MobileError(c, http.StatusForbidden, msg)
 			return
 		}
 
@@ -273,13 +282,16 @@ func MobileMe(pool *pgxpool.Pool) gin.HandlerFunc {
 		uid := middleware.MustMobileUID(c)
 		ctx := c.Request.Context()
 
-		var username string
+		var username, banReason string
 		var regSeq, avatarVer int64
 		var avatarKey *string
+		var isMod, liveryBanned, paddockBanned bool
+		var banUntil *time.Time
 		err := pool.QueryRow(ctx, `
-			SELECT username, reg_seq, avatar_key, avatar_version
+			SELECT username, reg_seq, avatar_key, avatar_version,
+			       is_livery_moderator, livery_ban_until, livery_banned, paddock_banned, livery_ban_reason
 			FROM users WHERE id = $1
-		`, uid).Scan(&username, &regSeq, &avatarKey, &avatarVer)
+		`, uid).Scan(&username, &regSeq, &avatarKey, &avatarVer, &isMod, &banUntil, &liveryBanned, &paddockBanned, &banReason)
 		if err != nil {
 			common.MobileError(c, http.StatusUnauthorized, "账号不存在")
 			return
@@ -291,14 +303,44 @@ func MobileMe(pool *pgxpool.Pool) gin.HandlerFunc {
 			SELECT COALESCE(SUM(pts), 0)::bigint FROM scored WHERE user_id = $2
 		`, verNull, uid).Scan(&totalPoints)
 
+		banStatus, remSec, banMsg := model.FormatCooldownSummary(paddockBanned, liveryBanned, banUntil, banReason, time.Now())
+		effectiveMod := isMod && banStatus == "active"
+		modPendingSubs, modPendingFeedbacks := 0, 0
+		activeClaimedSubID := ""
+		var activeClaimExpiresAtMs int64
+		if effectiveMod {
+			releaseExpiredClaims(ctx, pool)
+			_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM livery_submissions WHERE status = 'pending'`).Scan(&modPendingSubs)
+			_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM livery_feedbacks WHERE status = 'pending'`).Scan(&modPendingFeedbacks)
+			var cExp *time.Time
+			_ = pool.QueryRow(ctx, `
+				SELECT id::text, claim_expires_at
+				FROM livery_submissions
+				WHERE status = 'claimed' AND claimed_by = $1 AND claim_expires_at > now()
+				ORDER BY updated_at DESC
+				LIMIT 1
+			`, uid).Scan(&activeClaimedSubID, &cExp)
+			if cExp != nil {
+				activeClaimExpiresAtMs = cExp.UnixMilli()
+			}
+		}
 		avatarURL := service.AvatarPublicURL(ctx, pool, uid, avatarKey, avatarVer)
 		c.JSON(http.StatusOK, gin.H{
-			"user_id":      uid.String(),
-			"username":     username,
-			"reg_seq":      regSeq,
-			"has_avatar":   avatarKey != nil && *avatarKey != "",
-			"avatar_url":   avatarURL,
-			"total_points": totalPoints,
+			"user_id":                     uid.String(),
+			"username":                    username,
+			"reg_seq":                     regSeq,
+			"has_avatar":                  avatarKey != nil && *avatarKey != "",
+			"avatar_url":                  avatarURL,
+			"total_points":                totalPoints,
+			"is_livery_moderator":         effectiveMod,
+			"mod_pending_submissions":     modPendingSubs,
+			"mod_pending_feedbacks":       modPendingFeedbacks,
+			"mod_pending_count":           modPendingSubs + modPendingFeedbacks,
+			"active_claimed_submission_id": activeClaimedSubID,
+			"active_claim_expires_at_ms":  activeClaimExpiresAtMs,
+			"livery_ban_status":           banStatus,
+			"livery_ban_rem_sec":          remSec,
+			"livery_ban_message":          banMsg,
 		})
 	}
 }
