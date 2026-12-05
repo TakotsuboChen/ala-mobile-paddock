@@ -52,14 +52,20 @@ func LoadGarageFromEnv() *GarageConfig {
 	}
 	bucket := strings.TrimSpace(os.Getenv("GARAGE_BUCKET"))
 	if bucket == "" {
-		bucket = "paddock-avatars"
+		// Production Garage bucket alias on VPS is "avatars" (438 objects); override via GARAGE_BUCKET if needed.
+		bucket = "avatars"
+	}
+	region := strings.TrimSpace(os.Getenv("GARAGE_REGION"))
+	if region == "" {
+		// Matches garage.toml [s3_api] s3_region = "paddock" in both repo and production VPS.
+		region = "paddock"
 	}
 	return &GarageConfig{
 		Endpoint:  ep,
 		Bucket:    bucket,
 		KeyID:     keyID,
 		KeySecret: secret,
-		Region:    "garage",
+		Region:    region,
 	}
 }
 
@@ -119,11 +125,63 @@ func AvatarPublicURL(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID, 
 	return model.AvatarURL(userID, avatarKey, avatarVersion, "")
 }
 
-var storageHTTPClient = &http.Client{
-	Timeout: 30 * time.Second,
+func newPooledStorageHTTPClient(timeout time.Duration, bypassProxy bool) *http.Client {
+	tr := &http.Transport{
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if bypassProxy {
+		tr.Proxy = nil
+	} else {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
 }
 
-// SignOSSV4 computes the OSS4-HMAC-SHA256 Authorization header and canonical request pieces.
+var (
+	storageHTTPClient      = newPooledStorageHTTPClient(30*time.Second, false)
+	garageHTTPClient       = newPooledStorageHTTPClient(30*time.Second, true)
+	garageStreamHTTPClient = newPooledStorageHTTPClient(120*time.Second, true)
+)
+
+// BuildOSSV4CanonicalRequest constructs the OSS V4 CanonicalRequest string.
+// Exported for deterministic unit testing against Aliyun's official & production vectors.
+func BuildOSSV4CanonicalRequest(method, canonicalURI, canonicalQuery, canonicalHeaders, additionalHeaders string) string {
+	const payloadHash = "UNSIGNED-PAYLOAD"
+	return strings.Join([]string{
+		strings.ToUpper(method),
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders,
+		additionalHeaders,
+		payloadHash,
+	}, "\n")
+}
+
+// ComputeOSSV4Signature derives the aliyun_v4 signing key chain and computes the hex signature.
+func ComputeOSSV4Signature(sk, dateStamp, region, amzDate, canonicalRequest string) string {
+	scope := fmt.Sprintf("%s/%s/oss/aliyun_v4_request", dateStamp, region)
+	canonHash := sha256HexBytes([]byte(canonicalRequest))
+	stringToSign := strings.Join([]string{
+		"OSS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		canonHash,
+	}, "\n")
+
+	kDate := hmacSHA256Raw([]byte("aliyun_v4"+sk), []byte(dateStamp))
+	kRegion := hmacSHA256Raw(kDate, []byte(region))
+	kService := hmacSHA256Raw(kRegion, []byte("oss"))
+	kSigning := hmacSHA256Raw(kService, []byte("aliyun_v4_request"))
+	return hex.EncodeToString(hmacSHA256Raw(kSigning, []byte(stringToSign)))
+}
+
+// SignOSSV4 computes the OSS4-HMAC-SHA256 Authorization header and signed request headers.
 // Exported for deterministic unit testing against Aliyun's official specification vector.
 func SignOSSV4(method, bucket, key, host, region, ak, sk, contentType string, now time.Time, schemeHostBase string) (fullURL string, headers http.Header) {
 	utc := now.UTC()
@@ -140,13 +198,16 @@ func SignOSSV4(method, bucket, key, host, region, ak, sk, contentType string, no
 	}
 
 	const payloadHash = "UNSIGNED-PAYLOAD"
-	// Per Aliyun OSS V4 specification:
-	// CanonicalHeaders includes host + all x-oss-* headers sorted alphabetically.
-	// AdditionalHeaders lists ONLY non-x-oss-* headers included in CanonicalHeaders ("host").
+	ct := strings.TrimSpace(contentType)
+	// 按 OSS V4 规范：当请求携带 Content-Type 时，content-type 属于默认强制签名头，
+	// 必须按字典序纳入 CanonicalHeaders（排在 x-oss-* 之前），且不列入 AdditionalHeaders；
+	// host 不作为默认签名头参与签名（与生产验证过的 Rust 版及官方 SDK 默认行为一致）。
 	var canonHeaders strings.Builder
-	canonHeaders.WriteString("host:")
-	canonHeaders.WriteString(strings.ToLower(host))
-	canonHeaders.WriteByte('\n')
+	if ct != "" {
+		canonHeaders.WriteString("content-type:")
+		canonHeaders.WriteString(ct)
+		canonHeaders.WriteByte('\n')
+	}
 	canonHeaders.WriteString("x-oss-content-sha256:")
 	canonHeaders.WriteString(payloadHash)
 	canonHeaders.WriteByte('\n')
@@ -154,41 +215,18 @@ func SignOSSV4(method, bucket, key, host, region, ak, sk, contentType string, no
 	canonHeaders.WriteString(amzDate)
 	canonHeaders.WriteByte('\n')
 
-	additionalHeaders := "host"
-	canonicalRequest := strings.Join([]string{
-		strings.ToUpper(method),
-		canonicalURI,
-		"", // query string empty
-		canonHeaders.String(),
-		additionalHeaders,
-		payloadHash,
-	}, "\n")
-
+	canonicalRequest := BuildOSSV4CanonicalRequest(method, canonicalURI, "", canonHeaders.String(), "")
 	scope := fmt.Sprintf("%s/%s/oss/aliyun_v4_request", dateStamp, region)
-	canonHash := sha256HexBytes([]byte(canonicalRequest))
-	stringToSign := strings.Join([]string{
-		"OSS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		canonHash,
-	}, "\n")
+	sig := ComputeOSSV4Signature(sk, dateStamp, region, amzDate, canonicalRequest)
 
-	kDate := hmacSHA256Raw([]byte("aliyun_v4"+sk), []byte(dateStamp))
-	kRegion := hmacSHA256Raw(kDate, []byte(region))
-	kService := hmacSHA256Raw(kRegion, []byte("oss"))
-	kSigning := hmacSHA256Raw(kService, []byte("aliyun_v4_request"))
-	sig := hex.EncodeToString(hmacSHA256Raw(kSigning, []byte(stringToSign)))
-
-	authHeader := fmt.Sprintf("OSS4-HMAC-SHA256 Credential=%s/%s,AdditionalHeaders=%s,Signature=%s",
-		ak, scope, additionalHeaders, sig)
+	authHeader := fmt.Sprintf("OSS4-HMAC-SHA256 Credential=%s/%s,Signature=%s", ak, scope, sig)
 
 	h := make(http.Header)
-	h.Set("Host", host)
 	h.Set("x-oss-date", amzDate)
 	h.Set("x-oss-content-sha256", payloadHash)
 	h.Set("Authorization", authHeader)
-	if contentType != "" {
-		h.Set("Content-Type", contentType)
+	if ct != "" {
+		h.Set("Content-Type", ct)
 	}
 	return fullURL, h
 }
@@ -378,7 +416,7 @@ func (g *GarageConfig) do(ctx context.Context, method, key, contentType string, 
 		req.ContentLength = int64(len(body))
 	}
 
-	resp, err := storageHTTPClient.Do(req)
+	resp, err := garageHTTPClient.Do(req)
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -438,23 +476,37 @@ func hmacSHA256Raw(key, msg []byte) []byte {
 }
 
 func encodeObjectPath(key string) string {
-	segs := strings.Split(key, "/")
-	for i, s := range segs {
-		segs[i] = urlPathSegment(s)
-	}
-	return strings.Join(segs, "/")
+	return uriEncode(key, false)
 }
 
 func urlPathSegment(s string) string {
-	esc := url.PathEscape(s)
-	// Ensure '+' etc match RFC3986 path segment expectations.
-	return strings.ReplaceAll(esc, "+", "%2B")
+	return uriEncode(s, true)
+}
+
+// uriEncode follows RFC 3986 unreserved characters (A-Za-z0-9-._~), encoding '/' only when encodeSlash is true.
+func uriEncode(s string, encodeSlash bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isUnreserved := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~'
+		if isUnreserved || (c == '/' && !encodeSlash) {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
 }
 
 func truncateErrBody(b []byte) string {
 	s := strings.TrimSpace(string(b))
-	if len(s) > 200 {
-		return s[:200] + "..."
+	// 保留足够长度以完整记录 OSS XML 错误体中的 <Code>/<Message>/<CanonicalRequest>
+	if len(s) > 1024 {
+		return s[:1024] + "..."
 	}
 	return s
 }
