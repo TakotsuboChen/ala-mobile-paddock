@@ -8,9 +8,13 @@
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
-## [Unreleased] - 2026-12-02（随 2.0.0 上线补丁，保持版本号 2.0.0）
+## [Unreleased] - 2026-12-05（随 2.0.0 上线补丁，保持版本号 2.0.0）
 
 ### Added
+- **云端涂装市场、双向反馈与审核系统**（`0018_liveries.sql`–`0024_livery_v3.sql`、`constant/livery.go`、`model/livery.go`、`service/livery_*.go`、`controller/*liveries*.go`、`web/src/features/liveries/`、`web/src/routes/_authenticated/liveries-manage.tsx`）：
+  - 覆盖 1950–2026 官方 F1 赛历（含「季前涂装」）与虚构涂装创作；统一 `1:1` PNG 自动规范化（1024/2048、`≤2MB`）、`256×256` 预览图、`.aliv`（AES-256-GCM）密文存储，以及 ETag / 304 与同内容增量复用。
+  - 支持草稿自动保存与编辑事务快照（`begin-edit` / `commit-edit` / `revert-edit` / `?discard=1`）、市场变更后关联草稿自动失效（`draft_expired`）、同包单活跃更新请求互斥约束，以及车队名全盘统一为「红牛二队」（保留旧名搜索别名）。
+  - 提供指定审核员 `1h` 限时单人认领、后台超时自动释放、违规历史追溯与分级处罚（默认 3 天冷却 / 永久封禁），以及用户—审核员—原作者双向问题反馈中心与 `/liveries-manage` Web 管理台。
 - **层级公共文档中心与后台 Markdown 编辑器**（`0015_docs.sql`–`0017_docs_hierarchy.sql`、`model/doc*.go`、`service/doc_storage.go`、`controller/docs.go`、`web/src/features/docs/`、`web/src/routes/docs/`、`web/src/routes/_authenticated/docs-manage.tsx`）：
   - 公共访客端 `/docs` 与 `/docs/*` 多级路径路由，提供纯文件夹展开、树状目录筛选、左侧抽屉移动端目录、右侧/悬浮本页目录、回顶按钮及 `.md` 导出；独立标签页标题为 `<站点名> 文档中心`。
   - 后台管理端 `/docs-manage`（与访客端完全隔离）提供 Tiptap 所见即所得与源码双模编辑（支持表格、KaTeX 数学公式、Mermaid 图表与代码高亮）、吸顶工具栏（含快捷保存）、实时大纲导航、同级排序、非空删除保护（`409`）与 S3/OSS 图床媒体管理。
