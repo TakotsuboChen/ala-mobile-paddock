@@ -8,9 +8,14 @@
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
-## [Unreleased] - 2026-12-05（随 2.0.0 上线补丁，保持版本号 2.0.0）
+## [Unreleased] - 2026-12-06（随 2.0.0 上线补丁，保持版本号 2.0.0）
 
 ### Added
+- **涂装 Cloudflare R2 私有源站与 EdgeOne CDN 分域分发体系**（`0025_livery_r2_backend.sql`、`service/{r2,cdn_auth,cdn_warmup,livery_storage,livery_publish_sync,livery_r2_migrate}.go`、`controller/{admin_livery_storage,mobile_liveries}.go`、`web/src/features/system-settings/livery-storage.tsx`）：
+  - 新增 R2 私有 S3v4 客户端、`.aliv` 独立加速域名（`livery_blob_public_base`）与 Type-A 临时鉴权（`none`/`tencent`/`aliyun`/`doge`）、管理台 `/system-settings/livery-storage` 自检与两阶段零感存量迁移。
+  - 上传暂存与审核图留存本地 Garage；审批 `Approve` 开启 16 并发 Fail-Closed 直写 R2 并流水线重叠执行 `CoreShieldWarmSession` 预热代表性电信 VIP，事务提交前完成上层共享缓存预热，提交后后台 25-VIP 扩温与定期保活。
+  - 保留 `DefaultMaxHotGarageMirrorBytes`（`3 GiB`）自动淘汰的本地 Garage 热备副本专供客户端 `?proxy=1` 紧急兜底，`r2` 模式主预览与下载直指 CDN、不占用 VPS 带宽；复用 OSS/Garage 连接池（`Proxy: nil`）并优化 `RenderPreview256` 单遍渲染。
+
 - **云端涂装市场、双向反馈与审核系统**（`0018_liveries.sql`–`0024_livery_v3.sql`、`constant/livery.go`、`model/livery.go`、`service/livery_*.go`、`controller/*liveries*.go`、`web/src/features/liveries/`、`web/src/routes/_authenticated/liveries-manage.tsx`）：
   - 覆盖 1950–2026 官方 F1 赛历（含「季前涂装」）与虚构涂装创作；统一 `1:1` PNG 自动规范化（1024/2048、`≤2MB`）、`256×256` 预览图、`.aliv`（AES-256-GCM）密文存储，以及 ETag / 304 与同内容增量复用。
   - 支持草稿自动保存与编辑事务快照（`begin-edit` / `commit-edit` / `revert-edit` / `?discard=1`）、市场变更后关联草稿自动失效（`draft_expired`）、同包单活跃更新请求互斥约束，以及车队名全盘统一为「红牛二队」（保留旧名搜索别名）。

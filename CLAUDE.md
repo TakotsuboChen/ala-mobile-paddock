@@ -22,7 +22,7 @@
 ## 仓库核心不变量（改前必读）
 
 - **静态预压缩防二次 gzip**：`router/main.go` 中 `gzip.Gzip(...)` 必须放在 `r.NoRoute` 链内并以 `!serveFS.Exists("/", c.Request.URL.Path)` 为守卫（对齐 NewAPI `web-router.go`）。禁止用全局 `r.Use(gzip.Gzip(...))` 包裹 `ServeFrontendFiles`，否则预压缩静态资源会被二次压缩导致浏览器 `ERR_CONTENT_DECODING_FAILED`。
-- **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，`0014`–`0024` 为已上线 2.0.0 迁移；**禁止改动任何已应用编号**，新迁移只可追加 `0025+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
+- **历史库平滑升级契约**：`migrations/` 下 `0001`–`0013` 与历史 Rust `_sqlx_migrations` 一一对应，`0014`–`0025` 为已上线 2.0.0 迁移；**禁止改动任何已应用编号**，新迁移只可追加 `0026+`。`model/migrate.go` 在检测到 `_sqlx_migrations` 或现有列时跳过 `0001`–`0013`；`EnsureBootstrapAdmin` 在 `admins` 非空时绝不写入默认账号；`common/crypto.go` 兼容历史 `$argon2id$` PHC 哈希。
 - **公共文档中心与后台编辑隔离**：`/docs` 与 `/docs/*` 为纯访客树状只读门户（禁止塞入编辑 UI 或后台接口调用），管理员编辑与附件上传（经 `service/doc_storage.go` 存 Garage/OSS）统一在 `/docs-manage`；纯文件夹 `node_type='folder'` 不可跳转且删非空节点触发 `ON DELETE RESTRICT` 返回 `409`；改动公共路由须保持 `spa_docs_route_test.go` 通过。
 - **品牌字标与 Favicon 纯矢量红线**：`CamdaWordmarkLogo` 与 `controller/camda_logo.svg` 必须保持零 `@font-face` 的纯 SVG `<path>` 轮廓（禁止退回 `<text>` + WOFF2/异步 CSS，否则 Chromium/Edge Favicon 0ms 抓帧因 FOIT 变空白且页内字标偶发回退系统字体）；`web/index.html` 默认 `?v=<sha256[:8]>` 须对齐 `/api/status` 返回值，`useSystemConfig` 仅在 `status?.logo` 就绪且变化时替换 `<link rel="icon">` 节点，避免加载态降级覆写为裸 `/api/public/logo`。
 - **单一事实源与迁移行为一致性**：
@@ -32,4 +32,5 @@
 - **涂装市场核心不变量（2026-12-05）**：
   - `ALIV1`（AES-256-GCM）密钥混淆分片须与 `../ala-mobile-tool/native/src/aliv_crypto.c` 逐字节一致；预览图统一 `256×256` JPEG，上传 PNG 硬性要求 `1:1`（`256..8192`）并自动规范为 `1024/2048` 且 `≤2MB`（`service/livery_png.go`）；全盘车队展示名统一 `红牛二队`（保留旧名检索别名）。
   - PostgreSQL 含 `LEFT JOIN` 的加锁查询必须写 `FOR UPDATE OF <主表别名>`（裸 `FOR UPDATE` 在真库报 `0A000`）；审核认领租约 `1h`、每审核员同时限认领 `1` 单、同一 `target_pack_id` 同时仅允许 `1` 条活跃更新请求（部分唯一索引），由后台 1 分钟协程 `controller.ReleaseExpiredLiveryClaims` 自动回收超时认领。
+  - R2 + EdgeOne CDN 分发红线（2026-12-06）：开启 `r2` 模式后暂存与审核图留本地 Garage，审批 `Approve` 开启 `16` 并发 Fail-Closed 写 R2 并重叠执行 `CoreShieldWarmSession` 在提交可见前点亮 EdgeOne 上层共享缓存（提交后后台 25-VIP 扩温）；已上架对象始终返回 CDN URL（绝不因预热未完把主下载导回 VPS），本地 Garage 仅保留 `DefaultMaxHotGarageMirrorBytes`（`3 GiB`）自动裁剪的热备副本用于 `?proxy=1` 断流应急，`r2DirectHTTPClient` 隔离代理状态。
 - **部署与安全红线**：线上切换镜像只修改服务端 `.env` 的 `PADDOCK_IMAGE`，保持 `deploy/docker-compose.vps.yml` 与线上逐字一致；严禁向 git 提交任何生产 IP、密码、密钥或 `.env`。
