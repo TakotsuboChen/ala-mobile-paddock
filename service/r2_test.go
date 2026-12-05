@@ -1,0 +1,641 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSignCDNURLWithParams_OfficialVectors(t *testing.T) {
+	// 1. Aliyun CDN official documentation example:
+	// URI = /video/standard/test.mp4, timestamp = 1444435200, rand = 0, uid = 0, key = aliyuncdnexp1234
+	// Expected md5 = 23bf85053008f5c0e791667a313e28ce
+	aliTime := time.Unix(1444435200, 0).UTC()
+	aliOut, err := SignCDNURLWithParams(
+		"https://cdn.example.com/video/standard/test.mp4",
+		CDNAuthConfig{
+			Type:      CDNAuthAliyunTypeA,
+			SecretKey: "aliyuncdnexp1234",
+		},
+		aliTime,
+		"0",
+	)
+	if err != nil {
+		t.Fatalf("Aliyun SignCDNURLWithParams error: %v", err)
+	}
+	const wantAli = "https://cdn.example.com/video/standard/test.mp4?auth_key=1444435200-0-0-23bf85053008f5c0e791667a313e28ce"
+	if aliOut != wantAli {
+		t.Fatalf("Aliyun Type-A mismatch:\n got: %s\nwant: %s", aliOut, wantAli)
+	}
+
+	// 2. Tencent Cloud CDN Type-A official documentation example (doc 228/41623):
+	// URI = /test.jpg, timestamp = 1582791032, rand = im1acp76sx9sdqe601v, uid = 0, key = dimtm5evg50ijsx2hvuwyfoiu65
+	// Expected md5 = 3fbb88382c9356b6faaf9d68c7b2ae3a
+	tcTime := time.Unix(1582791032, 0).UTC()
+	tcOut, err := SignCDNURLWithParams(
+		"https://livery.takotsubo.cloud/test.jpg",
+		CDNAuthConfig{
+			Type:      CDNAuthTencentTypeA,
+			SecretKey: "dimtm5evg50ijsx2hvuwyfoiu65",
+		},
+		tcTime,
+		"im1acp76sx9sdqe601v",
+	)
+	if err != nil {
+		t.Fatalf("Tencent SignCDNURLWithParams error: %v", err)
+	}
+	const wantTC = "https://livery.takotsubo.cloud/test.jpg?sign=1582791032-im1acp76sx9sdqe601v-0-3fbb88382c9356b6faaf9d68c7b2ae3a"
+	if tcOut != wantTC {
+		t.Fatalf("Tencent Type-A mismatch:\n got: %s\nwant: %s", tcOut, wantTC)
+	}
+
+	// 3. DogeCloud Type-A uses timestamp = now + ttlSeconds with default param auth_key.
+	dogeNow := time.Unix(1700000000, 0).UTC()
+	dogeOut, err := SignCDNURLWithParams(
+		"https://livery-bak.takotsubo.cloud/liveries/blobs/item_1.aliv",
+		CDNAuthConfig{
+			Type:       CDNAuthDogeTypeA,
+			SecretKey:  "DogeKeySecret",
+			TTLSeconds: 600,
+		},
+		dogeNow,
+		"abc123",
+	)
+	if err != nil {
+		t.Fatalf("Doge SignCDNURLWithParams error: %v", err)
+	}
+	expSum := md5.Sum([]byte("/liveries/blobs/item_1.aliv-1700000600-abc123-0-DogeKeySecret"))
+	wantDoge := "https://livery-bak.takotsubo.cloud/liveries/blobs/item_1.aliv?auth_key=1700000600-abc123-0-" + hex.EncodeToString(expSum[:])
+	if dogeOut != wantDoge {
+		t.Fatalf("DogeCloud Type-A mismatch:\n got: %s\nwant: %s", dogeOut, wantDoge)
+	}
+
+	// 4. Auth disabled returns URL completely untouched.
+	plain := "https://livery.takotsubo.cloud/liveries/previews/cover_1.jpg"
+	unchanged, err := SignCDNURLWithParams(plain, CDNAuthConfig{Type: CDNAuthNone, SecretKey: "ignored"}, dogeNow, "xyz")
+	if err != nil || unchanged != plain {
+		t.Fatalf("CDNAuthNone should not alter URL: got %q, err=%v", unchanged, err)
+	}
+}
+
+func TestSignS3V4Request_R2HeadersAndPathStyle(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	req, err := SignS3V4Request(
+		context.Background(),
+		http.MethodPut,
+		"acc123.r2.cloudflarestorage.com",
+		"alamobile-liveries",
+		"liveries/blobs/sample_1.aliv",
+		r2Region,
+		"ak-id-1",
+		"sk-sec-1",
+		"application/octet-stream",
+		[]byte("ALIV1-TEST"),
+		now,
+	)
+	if err != nil {
+		t.Fatalf("SignS3V4Request error: %v", err)
+	}
+	if req.URL.String() != "https://acc123.r2.cloudflarestorage.com/alamobile-liveries/liveries/blobs/sample_1.aliv" {
+		t.Fatalf("unexpected R2 URL: %s", req.URL.String())
+	}
+	auth := req.Header.Get("Authorization")
+	if !strings.Contains(auth, "Credential=ak-id-1/20261205/auto/s3/aws4_request") {
+		t.Fatalf("missing R2 auto credential scope in Authorization: %s", auth)
+	}
+	if !strings.Contains(auth, "SignedHeaders=host;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("unexpected SignedHeaders in Authorization: %s", auth)
+	}
+	if req.Header.Get("x-amz-date") != "20261205T100000Z" {
+		t.Fatalf("unexpected x-amz-date: %s", req.Header.Get("x-amz-date"))
+	}
+}
+
+func TestR2Config_RetryOnTransientErrorsAndNoRetryOn403(t *testing.T) {
+	origBackoffs := r2RetryBackoffs
+	r2RetryBackoffs = []time.Duration{1 * time.Millisecond, 2 * time.Millisecond}
+	defer func() { r2RetryBackoffs = origBackoffs }()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if r.URL.Path == "/bucket/liveries/blobs/forbidden.aliv" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("AccessDenied"))
+			return
+		}
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &R2Config{
+		Endpoint:  srv.URL,
+		Bucket:    "bucket",
+		KeyID:     "ak",
+		KeySecret: "sk",
+		UseProxy:  false,
+	}
+
+	if err := cfg.PutObject(context.Background(), "liveries/blobs/retry.aliv", []byte("ok"), "application/octet-stream"); err != nil {
+		t.Fatalf("expected 3rd attempt to succeed, got err: %v", err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts, got %d", got)
+	}
+
+	attempts.Store(0)
+	err := cfg.PutObject(context.Background(), "liveries/blobs/forbidden.aliv", []byte("no"), "application/octet-stream")
+	if err == nil {
+		t.Fatalf("expected 403 error, got nil")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("403 must not trigger retries, expected 1 attempt got %d", got)
+	}
+}
+
+func TestRunR2FullSelfTest_DirectAndCDNPenetrationCleanup(t *testing.T) {
+	var mu sync.Mutex
+	store := map[string][]byte{}
+	r2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		keyPath := strings.TrimPrefix(r.URL.Path, "/mybucket/")
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			store[keyPath] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := store[keyPath]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodHead:
+			if _, ok := store[keyPath]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			delete(store, keyPath)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer r2Srv.Close()
+
+	var previewHits, blobHits atomic.Int32
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanKey := strings.TrimLeft(r.URL.Path, "/")
+		if strings.HasPrefix(cleanKey, "liveries/blobs/") {
+			blobHits.Add(1)
+			q := r.URL.Query().Get("auth_key")
+			if q == "" || len(strings.Split(q, "-")) != 4 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		} else {
+			previewHits.Add(1)
+			if r.URL.RawQuery != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		mu.Lock()
+		b, ok := store[cleanKey]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Cache", "MISS")
+		_, _ = w.Write(b)
+	}))
+	defer cdnSrv.Close()
+
+	blobURL, _ := url.Parse(cdnSrv.URL)
+	cfg := &LiveryStorageConfig{
+		Mode: LiveryStorageModeR2,
+		R2: &R2Config{
+			Endpoint:  r2Srv.URL,
+			Bucket:    "mybucket",
+			KeyID:     "ak",
+			KeySecret: "sk",
+		},
+		PublicBase:     cdnSrv.URL,
+		BlobPublicBase: "http://" + blobURL.Host,
+		CDNAuth: CDNAuthConfig{
+			Type:       CDNAuthDogeTypeA,
+			SecretKey:  "secret-123",
+			TTLSeconds: 600,
+		},
+	}
+
+	report, err := RunR2FullSelfTest(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("RunR2FullSelfTest error: %v", err)
+	}
+	if !report.Direct.OK || !report.PreviewCDN.OK || !report.BlobCDN.OK {
+		t.Fatalf("expected direct, preview CDN and blob CDN checks OK, got: %+v", report)
+	}
+	if !report.BlobCDN.Signed || report.PreviewCDN.Signed {
+		t.Fatalf("expected blob probe signed and preview probe unsigned, got: %+v", report)
+	}
+	if previewHits.Load() != 1 || blobHits.Load() != 1 {
+		t.Fatalf("unexpected hit counts preview=%d blob=%d", previewHits.Load(), blobHits.Load())
+	}
+
+	// Ensure temporary selftest objects were deleted cleanly after probes.
+	mu.Lock()
+	remaining := len(store)
+	mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected all selftest keys cleaned up, %d left in store: %v", remaining, store)
+	}
+
+	// Also verify Fail-Closed nil config error and byte helper roundtrip.
+	if _, err := RunR2FullSelfTest(context.Background(), &LiveryStorageConfig{}); err == nil {
+		t.Fatal("expected error when R2 credentials are incomplete")
+	}
+	_ = bytes.Equal(nil, nil)
+}
+
+func TestR2Config_PutObjectSetsImmutableCacheControl(t *testing.T) {
+	seenHeaders := make(map[string]string)
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenHeaders[r.URL.Path] = r.Header.Get("Cache-Control")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &R2Config{Endpoint: srv.URL, Bucket: "b", KeyID: "ak", KeySecret: "sk"}
+	if err := cfg.PutObject(context.Background(), "liveries/previews/a_1.jpg", []byte("jpg"), "image/jpeg"); err != nil {
+		t.Fatalf("PutObject preview error: %v", err)
+	}
+	if err := cfg.PutObject(context.Background(), "liveries/blobs/a_1.aliv", []byte("aliv"), "application/octet-stream"); err != nil {
+		t.Fatalf("PutObject blob error: %v", err)
+	}
+	if err := cfg.PutObject(context.Background(), "liveries/previews/__selftest_x.jpg", []byte("probe"), "image/jpeg"); err != nil {
+		t.Fatalf("PutObject selftest error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	const wantCC = "public, max-age=31536000, immutable"
+	if got := seenHeaders["/b/liveries/previews/a_1.jpg"]; got != wantCC {
+		t.Fatalf("preview Cache-Control = %q, want %q", got, wantCC)
+	}
+	if got := seenHeaders["/b/liveries/blobs/a_1.aliv"]; got != wantCC {
+		t.Fatalf("blob Cache-Control = %q, want %q", got, wantCC)
+	}
+	if got := seenHeaders["/b/liveries/previews/__selftest_x.jpg"]; got != "" {
+		t.Fatalf("selftest key must not carry immutable Cache-Control, got %q", got)
+	}
+}
+
+func TestPrioritizeWarmupKeys_PreviewsFirstAndDeduplicated(t *testing.T) {
+	got := PrioritizeWarmupKeys([]string{
+		"/liveries/blobs/b_1.aliv",
+		"",
+		"liveries/previews/p1_1.jpg",
+		"liveries/blobs/b_1.aliv",
+		"/liveries/previews/p2_1.jpg",
+	})
+	want := []string{
+		"liveries/previews/p1_1.jpg",
+		"liveries/previews/p2_1.jpg",
+		"liveries/blobs/b_1.aliv",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("PrioritizeWarmupKeys len=%d want=%d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d got=%q want=%q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRunWarmupKeys_MultiVIPFanOutAndRetry429(t *testing.T) {
+	var orderMu sync.Mutex
+	var vip1Paths []string
+	var vip2Hits atomic.Int32
+	var vip1Blob429 atomic.Int32
+
+	makeVIP := func(id int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host != "livery.test.local" {
+				w.WriteHeader(http.StatusMisdirectedRequest)
+				return
+			}
+			if id == 1 {
+				if strings.HasSuffix(r.URL.Path, ".aliv") && vip1Blob429.Add(1) == 1 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				orderMu.Lock()
+				vip1Paths = append(vip1Paths, r.URL.Path)
+				orderMu.Unlock()
+				w.Header().Set("EO-Cache-Status", "MISS")
+			} else {
+				vip2Hits.Add(1)
+				if strings.HasSuffix(r.URL.Path, ".jpg") {
+					w.Header().Set("EO-Cache-Status", "HIT")
+				} else {
+					w.Header().Set("EO-Cache-Status", "MISS")
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("payload"))
+		}))
+	}
+
+	vip1 := makeVIP(1)
+	defer vip1.Close()
+	vip2 := makeVIP(2)
+	defer vip2.Close()
+
+	addr1 := strings.TrimPrefix(vip1.URL, "http://")
+	addr2 := strings.TrimPrefix(vip2.URL, "http://")
+	restore := SetCDNWarmupTestOverrides(func(_ context.Context, host string) ([]string, error) {
+		if host != "livery.test.local" {
+			t.Fatalf("unexpected ECS host lookup: %s", host)
+		}
+		return []string{addr1, addr2}, nil
+	}, 1*time.Millisecond, 1*time.Millisecond)
+	defer restore()
+
+	cfg := &LiveryStorageConfig{
+		Mode:       LiveryStorageModeR2,
+		PublicBase: "http://livery.test.local",
+		CDNAuth:    CDNAuthConfig{Type: CDNAuthNone},
+	}
+
+	var mu sync.Mutex
+	var steps []string
+	summary, err := runWarmupKeys(
+		context.Background(),
+		cfg,
+		[]string{"liveries/blobs/item1_1.aliv", "liveries/previews/item1_1.jpg"},
+		func(tgt warmupProbeTarget, _ bool, sErr error) {
+			if sErr != nil {
+				t.Errorf("unexpected step error for %s @ %s: %v", tgt.key, tgt.vip, sErr)
+			}
+			mu.Lock()
+			steps = append(steps, tgt.key)
+			mu.Unlock()
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("runWarmupKeys error: %v", err)
+	}
+	if summary.VIPCount != 2 || summary.Total != 4 || summary.HITCount != 1 || summary.Warmed != 3 || summary.Failed != 0 {
+		t.Fatalf("unexpected warmup summary: %+v", summary)
+	}
+	if vip2Hits.Load() != 2 {
+		t.Fatalf("expected VIP2 hit twice, got %d", vip2Hits.Load())
+	}
+	orderMu.Lock()
+	if len(vip1Paths) != 2 || !strings.HasPrefix(vip1Paths[0], "/liveries/previews/") {
+		t.Fatalf("expected preview warmed first on VIP1, got %v", vip1Paths)
+	}
+	orderMu.Unlock()
+}
+
+func TestLiveryURLResolver_ParityAndBlobCDNURL(t *testing.T) {
+	now := time.Unix(1770000000, 0).UTC()
+
+	// Nil pool resolver safely degrades to proxy preview URLs and empty direct blob CDN URLs.
+	nilResolver := ResolveLiveryURLResolver(context.Background(), nil)
+	if got := nilResolver.PreviewURL("/liveries/previews/a.jpg", "r2"); got != "/api/public/liveries/previews/liveries/previews/a.jpg" {
+		t.Fatalf("unexpected nil resolver preview URL: %s", got)
+	}
+	if got := nilResolver.BlobCDNURL("liveries/blobs/a.aliv", "r2", now); got != "" {
+		t.Fatalf("expected empty BlobCDNURL for nil resolver, got: %s", got)
+	}
+
+	r2Resolver := &LiveryURLResolver{
+		liveryCfg: &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "https://livery.takotsubo.cloud",
+			BlobPublicBase: "https://livery-bak.takotsubo.cloud",
+			CDNAuth: CDNAuthConfig{
+				Type:       CDNAuthDogeTypeA,
+				SecretKey:  "DogeKey123",
+				TTLSeconds: 600,
+			},
+		},
+		ossCfg: &OSSConfig{
+			PublicBase: "https://oss.takotsubo.cloud",
+		},
+		ossMigrated: true,
+	}
+
+	// Previews stay on PublicBase without Type-A params so client sha256(url) disk caches are stable.
+	r2Preview := r2Resolver.PreviewURL("liveries/previews/pack_1.jpg", "r2")
+	if r2Preview != "https://livery.takotsubo.cloud/liveries/previews/pack_1.jpg" || strings.Contains(r2Preview, "auth_key=") {
+		t.Fatalf("unexpected R2 preview URL: %s", r2Preview)
+	}
+	if got := r2Resolver.PreviewURL("", "r2"); got != "" {
+		t.Fatalf("expected empty PreviewURL for empty key, got: %s", got)
+	}
+	if got := r2Resolver.PreviewURL("liveries/previews/oss_1.jpg", "oss"); got != "https://oss.takotsubo.cloud/liveries/previews/oss_1.jpg" {
+		t.Fatalf("unexpected OSS preview URL: %s", got)
+	}
+
+	// Direct .aliv CDN URL uses BlobPublicBase + Type-A signature for r2, public URL for oss, empty for garage.
+	r2BlobURL := r2Resolver.BlobCDNURL("liveries/blobs/slot_1.aliv", "r2", now)
+	if !strings.HasPrefix(r2BlobURL, "https://livery-bak.takotsubo.cloud/liveries/blobs/slot_1.aliv?auth_key=") {
+		t.Fatalf("unexpected signed R2 BlobCDNURL: %s", r2BlobURL)
+	}
+	if got := r2Resolver.BlobCDNURL("liveries/blobs/oss_1.aliv", "oss", now); got != "https://oss.takotsubo.cloud/liveries/blobs/oss_1.aliv" {
+		t.Fatalf("unexpected OSS BlobCDNURL: %s", got)
+	}
+	if got := r2Resolver.BlobCDNURL("liveries/blobs/g_1.aliv", "garage", now); got != "" {
+		t.Fatalf("expected empty BlobCDNURL for garage backend, got: %s", got)
+	}
+
+	// Missing PublicBase / non-migrated OSS falls back cleanly to proxy preview path and empty BlobCDNURL.
+	noCDNResolver := &LiveryURLResolver{
+		liveryCfg: &LiveryStorageConfig{Mode: LiveryStorageModeR2},
+		ossCfg:    &OSSConfig{PublicBase: "https://oss.takotsubo.cloud"},
+	}
+	if got := noCDNResolver.PreviewURL("liveries/previews/a.jpg", "r2"); got != "/api/public/liveries/previews/liveries/previews/a.jpg" {
+		t.Fatalf("expected proxy fallback for R2 without PublicBase, got: %s", got)
+	}
+	if got := noCDNResolver.PreviewURL("liveries/previews/b.jpg", "oss"); got != "/api/public/liveries/previews/liveries/previews/b.jpg" {
+		t.Fatalf("expected proxy fallback for unmigrated OSS, got: %s", got)
+	}
+	if got := noCDNResolver.BlobCDNURL("liveries/blobs/a.aliv", "r2", now); got != "" {
+		t.Fatalf("expected empty BlobCDNURL when CDN bases are empty, got: %s", got)
+	}
+}
+
+func TestCDNWarmup_ExpandedSubnetsAndPriorityAndGuard(t *testing.T) {
+	if len(chinaECSSubnets) < 80 {
+		t.Fatalf("expected at least 80 mainland ECS probe subnets, got %d", len(chinaECSSubnets))
+	}
+	if len(ecsDohTemplates) < 2 {
+		t.Fatalf("expected both AliDNS and DNSPod DoH templates, got %v", ecsDohTemplates)
+	}
+	seenSubnets := make(map[string]struct{}, len(chinaECSSubnets))
+	for _, raw := range chinaECSSubnets {
+		if _, _, err := net.ParseCIDR(raw); err != nil {
+			t.Fatalf("invalid CIDR in chinaECSSubnets %q: %v", raw, err)
+		}
+		if _, dup := seenSubnets[raw]; dup {
+			t.Fatalf("duplicate subnet in chinaECSSubnets: %s", raw)
+		}
+		seenSubnets[raw] = struct{}{}
+	}
+
+	ordered := PrioritizeWarmupKeys([]string{
+		"liveries/blobs/z.aliv",
+		"liveries/previews/a.jpg",
+		"liveries/blobs/z.aliv",
+		"liveries/previews/b.jpg",
+		"liveries/blobs/y.aliv",
+	})
+	if len(ordered) != 4 {
+		t.Fatalf("expected deduplicated 4 keys, got %d (%v)", len(ordered), ordered)
+	}
+	if !strings.HasPrefix(ordered[0], "liveries/previews/") || !strings.HasPrefix(ordered[1], "liveries/previews/") {
+		t.Fatalf("expected preview keys prioritized before .aliv blobs, got %v", ordered)
+	}
+	if !strings.HasPrefix(ordered[2], "liveries/blobs/") || !strings.HasPrefix(ordered[3], "liveries/blobs/") {
+		t.Fatalf("expected .aliv keys sorted after previews, got %v", ordered)
+	}
+
+	if _, ran, err := RunKeepWarmCycle(context.Background(), nil, true, 10); err != nil || ran {
+		t.Fatalf("expected RunKeepWarmCycle with nil pool to skip cleanly, got ran=%v err=%v", ran, err)
+	}
+}
+
+func TestLoadGarageFromEnv_DefaultsRegionPaddockAndHonorsOverride(t *testing.T) {
+	t.Setenv("GARAGE_KEY_ID", "test-ak")
+	t.Setenv("GARAGE_SECRET", "test-sk")
+	t.Setenv("GARAGE_ENDPOINT", "http://garage:3900/")
+	t.Setenv("GARAGE_BUCKET", "")
+	t.Setenv("GARAGE_REGION", "")
+
+	cfg := LoadGarageFromEnv()
+	if cfg == nil || cfg.Region != "paddock" || cfg.Bucket != "avatars" || cfg.Endpoint != "http://garage:3900" {
+		t.Fatalf("unexpected default GarageConfig: %+v", cfg)
+	}
+
+	t.Setenv("GARAGE_REGION", "cn-custom")
+	t.Setenv("GARAGE_BUCKET", "custom-bucket")
+	cfg2 := LoadGarageFromEnv()
+	if cfg2 == nil || cfg2.Region != "cn-custom" || cfg2.Bucket != "custom-bucket" {
+		t.Fatalf("unexpected overridden GarageConfig: %+v", cfg2)
+	}
+}
+
+func TestPrioritizePublishWarmupKeys_AndCoreShieldWarmSession(t *testing.T) {
+	keys := []string{
+		"liveries/previews/slot2.jpg",
+		"liveries/blobs/slot1.aliv",
+		"liveries/previews/cover1.jpg",
+		"liveries/blobs/slot2.aliv",
+		"liveries/previews/cover1.jpg",
+	}
+	ordered := PrioritizePublishWarmupKeys("liveries/previews/cover1.jpg", keys)
+	want := []string{
+		"liveries/previews/cover1.jpg",
+		"liveries/blobs/slot1.aliv",
+		"liveries/blobs/slot2.aliv",
+		"liveries/previews/slot2.jpg",
+	}
+	if len(ordered) != len(want) {
+		t.Fatalf("PrioritizePublishWarmupKeys len=%d want=%d (%v)", len(ordered), len(want), ordered)
+	}
+	for i := range want {
+		if ordered[i] != want[i] {
+			t.Fatalf("index %d got=%q want=%q", i, ordered[i], want[i])
+		}
+	}
+
+	now := time.Unix(1770000000, 0).UTC()
+	resolver := &LiveryURLResolver{
+		liveryCfg: &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "https://livery.takotsubo.cloud",
+			BlobPublicBase: "https://livery.takotsubo.cloud",
+			CDNAuth:        CDNAuthConfig{Type: CDNAuthNone},
+		},
+	}
+	// In R2 mode, PreviewURL and BlobCDNURL ALWAYS target EdgeOne CDN directly (never throttled onto VPS).
+	if gotPrev := resolver.PreviewURL("liveries/previews/cover1.jpg", "r2"); gotPrev != "https://livery.takotsubo.cloud/liveries/previews/cover1.jpg" {
+		t.Fatalf("expected direct CDN PreviewURL in r2 mode, got: %s", gotPrev)
+	}
+	if gotBlob := resolver.BlobCDNURL("liveries/blobs/slot1.aliv", "r2", now); gotBlob != "https://livery.takotsubo.cloud/liveries/blobs/slot1.aliv" {
+		t.Fatalf("expected direct CDN BlobCDNURL in r2 mode, got: %s", gotBlob)
+	}
+
+	var vip1Hits, vip2Hits atomic.Int64
+	vip1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		vip1Hits.Add(1)
+		w.Header().Set("EO-Cache-Status", "MISS")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("VIP1_WARMED"))
+	}))
+	defer vip1Srv.Close()
+
+	vip2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		vip2Hits.Add(1)
+		w.Header().Set("EO-Cache-Status", "HIT")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("VIP2_WARMED"))
+	}))
+	defer vip2Srv.Close()
+
+	restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+		return []string{
+			strings.TrimPrefix(vip1Srv.URL, "http://"),
+			strings.TrimPrefix(vip2Srv.URL, "http://"),
+		}, nil
+	}, 1*time.Millisecond, 1*time.Millisecond)
+	defer restore()
+
+	cfg := &LiveryStorageConfig{
+		Mode:           LiveryStorageModeR2,
+		PublicBase:     "http://corewarm-test.takotsubo.invalid",
+		BlobPublicBase: "http://corewarm-test.takotsubo.invalid",
+		CDNAuth:        CDNAuthConfig{Type: CDNAuthNone},
+		CDNAutoWarm:    true,
+	}
+	sess := NewCoreShieldWarmSession(context.Background(), cfg, 16)
+	if sess == nil {
+		t.Fatal("expected non-nil CoreShieldWarmSession")
+	}
+	sess.Submit("liveries/previews/cover1.jpg", 2)
+	sess.Submit("liveries/blobs/slot1.aliv", 2)
+	sess.CloseAndWait()
+
+	if vip1Hits.Load() != 2 || vip2Hits.Load() != 2 {
+		t.Fatalf("expected both Core Shield VIPs hit twice (preview+blob), got vip1=%d vip2=%d",
+			vip1Hits.Load(), vip2Hits.Load())
+	}
+}

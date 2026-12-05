@@ -95,6 +95,8 @@ func main() {
 
 	bgCtx, cancelBg := context.WithCancel(context.Background())
 	defer cancelBg()
+	go service.StartLiveryPreviewKeepWarmLoop(bgCtx, pool)
+	go service.StartGarageHotMirrorPruneLoop(bgCtx, pool, garage)
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()

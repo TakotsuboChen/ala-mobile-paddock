@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
@@ -302,27 +303,51 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 			orderSQL = "p.download_count DESC, p.updated_at DESC"
 		}
 
+		outerOrderSQL := strings.ReplaceAll(orderSQL, "p.", "pg.")
 		limArg := addArg(limit)
 		offArg := addArg(offset)
 		listSQL := fmt.Sprintf(`
+			WITH paged AS (
+				SELECT
+					p.id, p.category, p.pack_kind, p.is_original, p.era, p.season_year, p.gp_id,
+					COALESCE(g.gp_name, '') AS gp_name, p.title, p.cover_key, p.cover_backend,
+					p.cover_version, p.bundle_version, p.download_count,
+					p.owner_user_id, COALESCE(u.username, '') AS owner_username, p.updated_at,
+					%s AS rel_rank
+				FROM livery_packs p
+				LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
+				LEFT JOIN users u ON u.id = p.owner_user_id
+				%s
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			item_stats AS (
+				SELECT
+					i.pack_id,
+					COUNT(*)::int AS item_count,
+					BOOL_OR(i.slot_type = 'livery') AS has_livery,
+					BOOL_OR(i.slot_type = 'suit') AS has_suit,
+					BOOL_OR(i.slot_type IN ('helmet_1', 'helmet_2')) AS has_helmet,
+					COALESCE(ARRAY_AGG(DISTINCT i.era ORDER BY i.era), '{}'::smallint[]) AS eras
+				FROM livery_items i
+				INNER JOIN paged pg ON pg.id = i.pack_id
+				GROUP BY i.pack_id
+			)
 			SELECT
-				p.id, p.category, p.pack_kind, p.is_original, p.era, p.season_year, p.gp_id,
-				COALESCE(g.gp_name, ''), p.title, p.cover_key, p.cover_backend,
-				p.cover_version, p.bundle_version, p.download_count,
-				p.owner_user_id, COALESCE(u.username, ''), p.updated_at,
-				COALESCE((SELECT COUNT(*) FROM livery_items i WHERE i.pack_id = p.id), 0)::int AS item_count,
-				EXISTS (SELECT 1 FROM livery_items i WHERE i.pack_id = p.id AND i.slot_type = 'livery') AS has_livery,
-				EXISTS (SELECT 1 FROM livery_items i WHERE i.pack_id = p.id AND i.slot_type = 'suit') AS has_suit,
-				EXISTS (SELECT 1 FROM livery_items i WHERE i.pack_id = p.id AND i.slot_type IN ('helmet_1', 'helmet_2')) AS has_helmet,
-				COALESCE((SELECT array_agg(DISTINCT i.era ORDER BY i.era) FROM livery_items i WHERE i.pack_id = p.id), '{}'::smallint[]) AS eras,
-				%s AS rel_rank
-			FROM livery_packs p
-			LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
-			LEFT JOIN users u ON u.id = p.owner_user_id
-			%s
+				pg.id, pg.category, pg.pack_kind, pg.is_original, pg.era, pg.season_year, pg.gp_id,
+				pg.gp_name, pg.title, pg.cover_key, pg.cover_backend,
+				pg.cover_version, pg.bundle_version, pg.download_count,
+				pg.owner_user_id, pg.owner_username, pg.updated_at,
+				COALESCE(s.item_count, 0),
+				COALESCE(s.has_livery, FALSE),
+				COALESCE(s.has_suit, FALSE),
+				COALESCE(s.has_helmet, FALSE),
+				COALESCE(s.eras, '{}'::smallint[]),
+				pg.rel_rank
+			FROM paged pg
+			LEFT JOIN item_stats s ON s.pack_id = pg.id
 			ORDER BY %s
-			LIMIT %s OFFSET %s
-		`, rankExpr, whereSQL, orderSQL, limArg, offArg)
+		`, rankExpr, whereSQL, orderSQL, limArg, offArg, outerOrderSQL)
 
 		rows, err := pool.Query(ctx, listSQL, args...)
 		if err != nil {
@@ -355,6 +380,7 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 			Eras          []int16 `json:"eras"`
 		}
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		items := make([]marketCard, 0, limit)
 		for rows.Next() {
 			var id, ownerID uuid.UUID
@@ -388,7 +414,7 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 				GPID:          gpID,
 				GPName:        gpName,
 				Title:         title,
-				CoverURL:      service.LiveryPreviewURL(ctx, pool, coverKey, coverBackend),
+				CoverURL:      urlResolver.PreviewURL(coverKey, coverBackend),
 				CoverVersion:  coverVer,
 				BundleVersion: bundleVer,
 				DownloadCount: dlCount,
@@ -517,6 +543,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			UpdatedAt      string `json:"updated_at"`
 		}
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		items := make([]detailItem, 0, 16)
 		contribSeen := make(map[string]struct{})
 		contributors := make([]string, 0, 8)
@@ -558,7 +585,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				PaintMetallic:  paintM,
 				FinishMatte:    finishM,
 				CanonicalName:  canon,
-				PreviewURL:     service.LiveryPreviewURL(ctx, pool, prevKey, backend),
+				PreviewURL:     urlResolver.PreviewURL(prevKey, backend),
 				BlobSHA256:     sha,
 				BlobSize:       bSize,
 				ItemVersion:    itemVer,
@@ -582,7 +609,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				"gp_name":               gpName,
 				"title":                 title,
 				"description":           desc,
-				"cover_url":             service.LiveryPreviewURL(ctx, pool, coverKey, coverBackend),
+				"cover_url":             urlResolver.PreviewURL(coverKey, coverBackend),
 				"cover_version":         coverVer,
 				"bundle_version":        bundleVer,
 				"download_count":        dlCount,
@@ -677,6 +704,7 @@ func MobileLiveryMatchReal(pool *pgxpool.Pool) gin.HandlerFunc {
 			ItemVersion    int64  `json:"item_version"`
 			AuthorUsername string `json:"author_username"`
 		}
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		var occupied []occupiedSlot
 		for rows.Next() {
 			var e, tID, pM, fM int16
@@ -690,7 +718,7 @@ func MobileLiveryMatchReal(pool *pgxpool.Pool) gin.HandlerFunc {
 					SlotType:       sType,
 					PaintMetallic:  pM,
 					FinishMatte:    fM,
-					PreviewURL:     service.LiveryPreviewURL(ctx, pool, pKey, backend),
+					PreviewURL:     urlResolver.PreviewURL(pKey, backend),
 					ItemVersion:    iVer,
 					AuthorUsername: author,
 				})
@@ -767,7 +795,7 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 		rows, err := tx.Query(ctx, `
 			SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
 			       i.paint_metallic, i.finish_matte, i.canonical_name,
-			       i.preview_key, i.storage_backend, i.blob_sha256, i.blob_size,
+			       i.preview_key, i.blob_key, i.storage_backend, i.blob_sha256, i.blob_size,
 			       i.item_version, COALESCE(u.username, '')
 			FROM livery_items i
 			LEFT JOIN users u ON u.id = i.author_user_id
@@ -792,21 +820,24 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			CanonicalName  string `json:"canonical_name"`
 			PreviewURL     string `json:"preview_url"`
 			BlobURL        string `json:"blob_url"`
+			CDNURL         string `json:"cdn_url,omitempty"`
 			BlobSHA256     string `json:"blob_sha256"`
 			BlobSize       int    `json:"blob_size"`
 			ItemVersion    int64  `json:"item_version"`
 			AuthorUsername string `json:"author_username"`
 		}
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
+		dlNow := time.Now()
 		items := make([]downloadItem, 0, 16)
 		for rows.Next() {
 			var iid uuid.UUID
 			var iEra, teamID, carDrvID, paintM, finishM int16
-			var slotType, canon, prevKey, backend, sha, author string
+			var slotType, canon, prevKey, blobKey, backend, sha, author string
 			var bSize int
 			var itemVer int64
 			if err := rows.Scan(
 				&iid, &iEra, &teamID, &slotType, &carDrvID,
-				&paintM, &finishM, &canon, &prevKey, &backend,
+				&paintM, &finishM, &canon, &prevKey, &blobKey, &backend,
 				&sha, &bSize, &itemVer, &author,
 			); err != nil {
 				common.MobileError(c, http.StatusInternalServerError, "解析下载列表失败")
@@ -826,8 +857,9 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 				PaintMetallic:  paintM,
 				FinishMatte:    finishM,
 				CanonicalName:  canon,
-				PreviewURL:     service.LiveryPreviewURL(ctx, pool, prevKey, backend),
+				PreviewURL:     urlResolver.PreviewURL(prevKey, backend),
 				BlobURL:        fmt.Sprintf("/v1/liveries/blobs/%s/%d", iid.String(), itemVer),
+				CDNURL:         urlResolver.BlobCDNURL(blobKey, backend, dlNow),
 				BlobSHA256:     sha,
 				BlobSize:       bSize,
 				ItemVersion:    itemVer,
@@ -847,7 +879,7 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			"pack_kind":      packKind,
 			"era":            era,
 			"season_year":    seasonYear,
-			"cover_url":      service.LiveryPreviewURL(ctx, pool, coverKey, coverBackend),
+			"cover_url":      urlResolver.PreviewURL(coverKey, coverBackend),
 			"bundle_version": bundleVer,
 			"download_count": dlCount,
 			"items":          items,
@@ -902,6 +934,7 @@ func MobileLiveryCheckUpdates(pool *pgxpool.Pool) gin.HandlerFunc {
 			CoverURL      string `json:"cover_url"`
 			UpdatedAt     string `json:"updated_at"`
 		}
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		var out []verRow
 		for rows.Next() {
 			var id uuid.UUID
@@ -913,7 +946,7 @@ func MobileLiveryCheckUpdates(pool *pgxpool.Pool) gin.HandlerFunc {
 					PackID:        id.String(),
 					Title:         title,
 					BundleVersion: bVer,
-					CoverURL:      service.LiveryPreviewURL(ctx, pool, coverKey, coverBackend),
+					CoverURL:      urlResolver.PreviewURL(coverKey, coverBackend),
 					UpdatedAt:     common.FormatBeijing(upd),
 				})
 			}
@@ -938,7 +971,8 @@ func MobileLiveryBlobGet(pool *pgxpool.Pool, garage *service.GarageConfig) gin.H
 			c.Status(http.StatusNotFound)
 			return
 		}
-		service.StreamLiveryObject(c, ctx, pool, garage, blobKey, backend, "application/octet-stream", "public, max-age=31536000, immutable", true)
+		allowRedirect := strings.TrimSpace(c.Query("proxy")) != "1"
+		service.StreamLiveryObject(c, ctx, pool, garage, blobKey, backend, "application/octet-stream", "public, max-age=31536000, immutable", allowRedirect)
 	}
 }
 
@@ -951,7 +985,19 @@ func ApiPublicLiveryPreviewGet(pool *pgxpool.Pool, garage *service.GarageConfig)
 			return
 		}
 		ctx := c.Request.Context()
-		service.StreamLiveryObject(c, ctx, pool, garage, key, "garage", "image/jpeg", "public, max-age=31536000, immutable", true)
+		var backend string
+		_ = pool.QueryRow(ctx, `
+			SELECT COALESCE(
+				(SELECT cover_backend FROM livery_packs WHERE cover_key = $1 LIMIT 1),
+				(SELECT storage_backend FROM livery_items WHERE preview_key = $1 LIMIT 1),
+				'garage'
+			)
+		`, key).Scan(&backend)
+		if backend == "" {
+			backend = "garage"
+		}
+		allowRedirect := strings.TrimSpace(c.Query("proxy")) != "1"
+		service.StreamLiveryObject(c, ctx, pool, garage, key, backend, "image/jpeg", "public, max-age=31536000, immutable", allowRedirect)
 	}
 }
 
@@ -1313,14 +1359,31 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		previewKey := fmt.Sprintf("liveries/staging/%s/%s.jpg", subID.String(), safeSlotSlug)
 		blobKey := fmt.Sprintf("liveries/staging/%s/%s.aliv", subID.String(), safeSlotSlug)
 
-		backend, err := service.PutLiveryObject(ctx, pool, garage, previewKey, processed.PreviewJPEG, "image/jpeg")
-		if err != nil {
-			common.MobileError(c, http.StatusBadGateway, err.Error())
-			return
-		}
-		if _, err := service.PutLiveryObject(ctx, pool, garage, blobKey, processed.EncryptedBox, "application/octet-stream"); err != nil {
-			service.DeleteLiveryObject(ctx, pool, garage, previewKey)
-			common.MobileError(c, http.StatusBadGateway, err.Error())
+		var backend, blobBackend string
+		var prevErr, blobErr error
+		var upWg sync.WaitGroup
+		upWg.Add(2)
+		go func() {
+			defer upWg.Done()
+			backend, prevErr = service.PutLiveryStagingObject(ctx, pool, garage, previewKey, processed.PreviewJPEG, "image/jpeg")
+		}()
+		go func() {
+			defer upWg.Done()
+			blobBackend, blobErr = service.PutLiveryStagingObject(ctx, pool, garage, blobKey, processed.EncryptedBox, "application/octet-stream")
+		}()
+		upWg.Wait()
+		if prevErr != nil || blobErr != nil {
+			if prevErr == nil {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, previewKey, backend)
+			}
+			if blobErr == nil {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, blobKey, blobBackend)
+			}
+			errToShow := prevErr
+			if errToShow == nil {
+				errToShow = blobErr
+			}
+			common.MobileError(c, http.StatusBadGateway, errToShow.Error())
 			return
 		}
 
@@ -1939,6 +2002,7 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 			}
 		}
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		pubLiveByPack := make(map[uuid.UUID][]livePackItemSnapshot)
 		loadPackLiveCached := func(packID uuid.UUID) []livePackItemSnapshot {
 			if m, ok := pubLiveByPack[packID]; ok {
@@ -1968,7 +2032,7 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 			if allowPreviews && r.targetPackID != nil {
 				liveItems = loadPackLiveCached(*r.targetPackID)
 				for _, li := range liveItems {
-					if u := service.LiveryPreviewURL(ctx, pool, li.PreviewKey, li.StorageBackend); u != "" {
+					if u := urlResolver.PreviewURL(li.PreviewKey, li.StorageBackend); u != "" {
 						livePrevByKey[li.SlotKey] = u
 					}
 				}
@@ -2241,21 +2305,38 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 		fullKey := fmt.Sprintf("liveries/staging/%s/proof_%s_full.jpg", subID.String(), proofID.String())
 		thumbKey := fmt.Sprintf("liveries/staging/%s/proof_%s_thumb.jpg", subID.String(), proofID.String())
 
-		backend, err := service.PutLiveryObject(ctx, pool, garage, fullKey, fullJPEG, "image/jpeg")
-		if err != nil {
-			common.MobileError(c, http.StatusBadGateway, err.Error())
-			return
-		}
-		if _, err := service.PutLiveryObject(ctx, pool, garage, thumbKey, thumbJPEG, "image/jpeg"); err != nil {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			common.MobileError(c, http.StatusBadGateway, err.Error())
+		var backend, thumbBackend string
+		var fullErr, thumbErr error
+		var pfWg sync.WaitGroup
+		pfWg.Add(2)
+		go func() {
+			defer pfWg.Done()
+			backend, fullErr = service.PutLiveryStagingObject(ctx, pool, garage, fullKey, fullJPEG, "image/jpeg")
+		}()
+		go func() {
+			defer pfWg.Done()
+			thumbBackend, thumbErr = service.PutLiveryStagingObject(ctx, pool, garage, thumbKey, thumbJPEG, "image/jpeg")
+		}()
+		pfWg.Wait()
+		if fullErr != nil || thumbErr != nil {
+			if fullErr == nil {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			}
+			if thumbErr == nil {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, thumbBackend)
+			}
+			errToShow := fullErr
+			if errToShow == nil {
+				errToShow = thumbErr
+			}
+			common.MobileError(c, http.StatusBadGateway, errToShow.Error())
 			return
 		}
 
 		tx, err := pool.Begin(ctx)
 		if err != nil {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusInternalServerError, "开启事务失败")
 			return
 		}
@@ -2669,8 +2750,7 @@ func sanitizeSubmissionEdits(deletedKeys []string, flagOverrides []model.SlotFla
 }
 
 func buildModMergedSlots(
-	ctx context.Context,
-	pool *pgxpool.Pool,
+	urlResolver *service.LiveryURLResolver,
 	subID uuid.UUID,
 	submitterName string,
 	meta model.SubmissionMeta,
@@ -2710,7 +2790,7 @@ func buildModMergedSlots(
 		var oldPaintM, oldFinishM int16
 		if liveOld, existed := liveByKey[s.SlotKey]; existed {
 			changeStatus = "replaced"
-			oldPrevURL = service.LiveryPreviewURL(ctx, pool, liveOld.PreviewKey, liveOld.StorageBackend)
+			oldPrevURL = urlResolver.PreviewURL(liveOld.PreviewKey, liveOld.StorageBackend)
 			oldPaintM = liveOld.PaintMetallic
 			oldFinishM = liveOld.FinishMatte
 		}
@@ -2744,7 +2824,7 @@ func buildModMergedSlots(
 		if t, ok := constant.LookupLiveryTeam(li.TeamID); ok {
 			teamName = t.TeamName
 		}
-		livePrevURL := service.LiveryPreviewURL(ctx, pool, li.PreviewKey, li.StorageBackend)
+		livePrevURL := urlResolver.PreviewURL(li.PreviewKey, li.StorageBackend)
 		if _, deleted := delSet[li.SlotKey]; deleted {
 			deletedSlots = append(deletedSlots, gin.H{
 				"slot_key":        li.SlotKey,
@@ -2901,6 +2981,7 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		violationsByUser := loadUsersViolationSummaries(ctx, pool, subUIDs)
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		out := make([]gin.H, 0, len(qRows))
 		for _, r := range qRows {
 			var liveItems []livePackItemSnapshot
@@ -2915,7 +2996,7 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 					}
 				}
 			}
-			slots, deletedSlots := buildModMergedSlots(ctx, pool, r.id, r.subName, r.meta, r.staged, liveItems)
+			slots, deletedSlots := buildModMergedSlots(urlResolver, r.id, r.subName, r.meta, r.staged, liveItems)
 			effectiveIsOrig := r.meta.IsOriginal
 			if r.packIsOrig != nil {
 				effectiveIsOrig = *r.packIsOrig
@@ -3448,64 +3529,214 @@ func executeSubmissionDecision(
 		newBackend    string
 	}
 
-	promoted := make([]promotedSlot, 0, len(staged))
-	var createdKeys []string
+	type keyBackendPair struct {
+		key     string
+		backend string
+	}
+	promoted := make([]promotedSlot, len(staged))
+	var createdMu sync.Mutex
+	var createdKeys []keyBackendPair
+	recordCreated := func(key, backend string) {
+		createdMu.Lock()
+		createdKeys = append(createdKeys, keyBackendPair{key: key, backend: backend})
+		createdMu.Unlock()
+	}
 	cleanupCreated := func() {
-		for _, k := range createdKeys {
-			service.DeleteLiveryObject(context.Background(), pool, garage, k)
+		createdMu.Lock()
+		toDelete := append([]keyBackendPair(nil), createdKeys...)
+		createdMu.Unlock()
+		if len(toDelete) == 0 {
+			return
+		}
+		var clWg sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for _, k := range toDelete {
+			clWg.Add(1)
+			go func(item keyBackendPair) {
+				defer clWg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, item.key, item.backend)
+			}(k)
+		}
+		clWg.Wait()
+	}
+
+	// Prefetch existing slot IDs/versions in one query when merging into an existing pack.
+	type existingItemMeta struct {
+		id  uuid.UUID
+		ver int64
+	}
+	existingMetaMap := make(map[string]existingItemMeta)
+	if targetPackID != nil && len(staged) > 0 {
+		if mRows, qErr := pool.Query(ctx, `
+			SELECT id, era, team_id, slot_type, item_version
+			FROM livery_items WHERE pack_id = $1
+		`, *targetPackID); qErr == nil {
+			for mRows.Next() {
+				var eid uuid.UUID
+				var eEra, eTeam int16
+				var eSlot string
+				var eVer int64
+				if mRows.Scan(&eid, &eEra, &eTeam, &eSlot, &eVer) == nil {
+					existingMetaMap[constant.SlotCompositeKey(eEra, eTeam, eSlot)] = existingItemMeta{id: eid, ver: eVer}
+				}
+			}
+			mRows.Close()
 		}
 	}
 
-	// Copy staged preview + encrypted ALIV1 bytes to immutable production keys before entering PG commit lock.
-	for _, s := range staged {
-		prevBytes, _, pErr := service.GetLiveryObjectBytes(ctx, pool, garage, s.PreviewKey, s.StorageBackend)
-		if pErr != nil {
-			cleanupCreated()
-			return http.StatusBadGateway, "读取待审预览图失败: " + pErr.Error(), nil
-		}
-		blobBytes, _, bErr := service.GetLiveryObjectBytes(ctx, pool, garage, s.BlobKey, s.StorageBackend)
-		if bErr != nil {
-			cleanupCreated()
-			return http.StatusBadGateway, "读取待审密文容器失败: " + bErr.Error(), nil
+	// Fail-closed R2 publish with overlapped EdgeOne Core Shield pre-warming:
+	// 16 workers read local Garage staging and push immutable keys directly to R2 (~8+ MiB/s),
+	// retain a bounded local Garage hot mirror for emergency ?proxy=1 fallback only, and immediately
+	// warm 1-2 Core Shield VIPs in parallel so players hit EO-Cache-Status: HIT at t=0s without touching VPS bandwidth.
+	liveryCfg, cfgErr := service.LoadLiveryStorageConfig(ctx, pool)
+	isR2Mode := cfgErr == nil && liveryCfg != nil && liveryCfg.Mode == service.LiveryStorageModeR2
+	if isR2Mode && liveryCfg.R2 == nil {
+		return http.StatusBadGateway, "已开启涂装 R2 存储模式但凭据未完整配置（Fail-Closed）", nil
+	}
+
+	// Copy staged previews + encrypted ALIV1 bytes concurrently to immutable production keys before entering PG commit lock.
+	if len(staged) > 0 {
+		var coreWarm *service.CoreShieldWarmSession
+		var cancelCoreWarm context.CancelFunc
+		if isR2Mode {
+			var coreWarmCtx context.Context
+			coreWarmCtx, cancelCoreWarm = context.WithTimeout(ctx, 35*time.Second)
+			defer cancelCoreWarm()
+			coreWarm = service.NewCoreShieldWarmSession(coreWarmCtx, liveryCfg, max(16, len(staged)*4))
 		}
 
-		// Determine item UUID and next version if replacing an existing slot in targetPackID.
-		itemUUID, _ := uuid.NewV7()
-		nextVer := int64(1)
-		if targetPackID != nil {
-			var existID uuid.UUID
-			var existVer int64
-			if qErr := pool.QueryRow(ctx, `
-				SELECT id, item_version FROM livery_items
-				WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-			`, *targetPackID, s.Era, s.TeamID, s.SlotType).Scan(&existID, &existVer); qErr == nil {
-				itemUUID = existID
-				nextVer = existVer + 1
+		promoCtx, cancelPromo := context.WithCancel(ctx)
+		defer cancelPromo()
+		var promoErrMu sync.Mutex
+		var promoHTTPStatus int
+		var promoErrMsg string
+		setPromoErr := func(status int, msg string) {
+			promoErrMu.Lock()
+			if promoErrMsg == "" {
+				promoHTTPStatus = status
+				promoErrMsg = msg
+				cancelPromo()
 			}
+			promoErrMu.Unlock()
 		}
 
-		pubPrevKey := fmt.Sprintf("liveries/previews/%s_%d.jpg", itemUUID.String(), nextVer)
-		pubBlobKey := fmt.Sprintf("liveries/blobs/%s_%d.aliv", itemUUID.String(), nextVer)
-		backend, upErr := service.PutLiveryObject(ctx, pool, garage, pubPrevKey, prevBytes, "image/jpeg")
-		if upErr != nil {
-			cleanupCreated()
-			return http.StatusBadGateway, upErr.Error(), nil
+		maxPromoWorkers := 6
+		if isR2Mode {
+			maxPromoWorkers = 16
 		}
-		createdKeys = append(createdKeys, pubPrevKey)
-		if _, upErr := service.PutLiveryObject(ctx, pool, garage, pubBlobKey, blobBytes, "application/octet-stream"); upErr != nil {
-			cleanupCreated()
-			return http.StatusBadGateway, upErr.Error(), nil
-		}
-		createdKeys = append(createdKeys, pubBlobKey)
+		var promoWg sync.WaitGroup
+		sem := make(chan struct{}, min(maxPromoWorkers, len(staged)))
+		for idx, s := range staged {
+			promoWg.Add(1)
+			go func(slotIdx int, stItem model.StagedSubmissionItem) {
+				defer promoWg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-promoCtx.Done():
+					return
+				}
 
-		promoted = append(promoted, promotedSlot{
-			staged:        s,
-			itemID:        itemUUID,
-			newVersion:    nextVer,
-			newPreviewKey: pubPrevKey,
-			newBlobKey:    pubBlobKey,
-			newBackend:    backend,
-		})
+				var prevBytes, blobBytes []byte
+				var pErr, bErr error
+				var readWg sync.WaitGroup
+				readWg.Add(2)
+				go func() {
+					defer readWg.Done()
+					prevBytes, _, pErr = service.GetLiveryObjectBytes(promoCtx, pool, garage, stItem.PreviewKey, stItem.StorageBackend)
+				}()
+				go func() {
+					defer readWg.Done()
+					blobBytes, _, bErr = service.GetLiveryObjectBytes(promoCtx, pool, garage, stItem.BlobKey, stItem.StorageBackend)
+				}()
+				readWg.Wait()
+				if pErr != nil {
+					setPromoErr(http.StatusBadGateway, "读取待审预览图失败: "+pErr.Error())
+					return
+				}
+				if bErr != nil {
+					setPromoErr(http.StatusBadGateway, "读取待审密文容器失败: "+bErr.Error())
+					return
+				}
+
+				itemUUID, _ := uuid.NewV7()
+				nextVer := int64(1)
+				if em, ok := existingMetaMap[constant.SlotCompositeKey(stItem.Era, stItem.TeamID, stItem.SlotType)]; ok {
+					itemUUID = em.id
+					nextVer = em.ver + 1
+				}
+
+				pubPrevKey := fmt.Sprintf("liveries/previews/%s_%d.jpg", itemUUID.String(), nextVer)
+				pubBlobKey := fmt.Sprintf("liveries/blobs/%s_%d.aliv", itemUUID.String(), nextVer)
+
+				var backend, blobBackend string
+				var prevUpErr, blobUpErr error
+				var putWg sync.WaitGroup
+				putWg.Add(2)
+				go func() {
+					defer putWg.Done()
+					backend, prevUpErr = service.PutLiveryObject(promoCtx, pool, garage, pubPrevKey, prevBytes, "image/jpeg")
+					if prevUpErr == nil {
+						recordCreated(pubPrevKey, backend)
+						if backend == service.LiveryStorageModeR2 {
+							if garage != nil && promoCtx.Err() == nil {
+								_ = garage.PutObject(promoCtx, pubPrevKey, prevBytes, "image/jpeg")
+							}
+							if coreWarm != nil {
+								coreWarm.Submit(pubPrevKey, 2)
+							}
+						}
+					}
+				}()
+				go func() {
+					defer putWg.Done()
+					blobBackend, blobUpErr = service.PutLiveryObject(promoCtx, pool, garage, pubBlobKey, blobBytes, "application/octet-stream")
+					if blobUpErr == nil {
+						recordCreated(pubBlobKey, blobBackend)
+						if blobBackend == service.LiveryStorageModeR2 {
+							if garage != nil && promoCtx.Err() == nil {
+								_ = garage.PutObject(promoCtx, pubBlobKey, blobBytes, "application/octet-stream")
+							}
+							if coreWarm != nil {
+								coreWarm.Submit(pubBlobKey, 2)
+							}
+						}
+					}
+				}()
+				putWg.Wait()
+
+				if prevUpErr != nil {
+					setPromoErr(http.StatusBadGateway, prevUpErr.Error())
+					return
+				}
+				if blobUpErr != nil {
+					setPromoErr(http.StatusBadGateway, blobUpErr.Error())
+					return
+				}
+
+				promoted[slotIdx] = promotedSlot{
+					staged:        stItem,
+					itemID:        itemUUID,
+					newVersion:    nextVer,
+					newPreviewKey: pubPrevKey,
+					newBlobKey:    pubBlobKey,
+					newBackend:    backend,
+				}
+			}(idx, s)
+		}
+		promoWg.Wait()
+		if promoErrMsg != "" {
+			if cancelCoreWarm != nil {
+				cancelCoreWarm()
+			}
+			coreWarm.CloseAndWait()
+			cleanupCreated()
+			return promoHTTPStatus, promoErrMsg, nil
+		}
+		// Drain remaining EdgeOne Core Shield pre-warm jobs before publishing DB visibility.
+		coreWarm.CloseAndWait()
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -3518,7 +3749,8 @@ func executeSubmissionDecision(
 	var packID uuid.UUID
 	var approvedBundleVer int64
 	var existingCoverKey string
-	var oldKeysToDelete []string
+	var coverKeyForWarm string
+	var oldKeysToDelete []keyBackendPair
 	stagedKeySet := make(map[string]struct{}, len(promoted))
 	for _, p := range promoted {
 		stagedKeySet[p.staged.SlotKey] = struct{}{}
@@ -3550,6 +3782,7 @@ func executeSubmissionDecision(
 		}
 		approvedBundleVer = 1
 		existingCoverKey = first.newPreviewKey
+		coverKeyForWarm = first.newPreviewKey
 	} else {
 		packID = *targetPackID
 		var existingCategory, existingTitle, existingCoverBackend string
@@ -3562,6 +3795,7 @@ func executeSubmissionDecision(
 			cleanupCreated()
 			return http.StatusNotFound, "目标套装不存在", nil
 		}
+		coverKeyForWarm = existingCoverKey
 		if existingCategory == "fictional" && existingIsOriginal && existingOwner != submitterID {
 			cleanupCreated()
 			return http.StatusForbidden, "无权更新他人原创虚构涂装", nil
@@ -3576,17 +3810,17 @@ func executeSubmissionDecision(
 			if !ok {
 				continue
 			}
-			var delPrev, delBlob string
+			var delPrev, delBlob, delBackend string
 			if qErr := tx.QueryRow(ctx, `
 				DELETE FROM livery_items
 				WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-				RETURNING preview_key, blob_key
-			`, packID, era, tid, sType).Scan(&delPrev, &delBlob); qErr == nil {
+				RETURNING preview_key, blob_key, storage_backend
+			`, packID, era, tid, sType).Scan(&delPrev, &delBlob, &delBackend); qErr == nil {
 				if delPrev != "" {
-					oldKeysToDelete = append(oldKeysToDelete, delPrev)
+					oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: delPrev, backend: delBackend})
 				}
 				if delBlob != "" {
-					oldKeysToDelete = append(oldKeysToDelete, delBlob)
+					oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: delBlob, backend: delBackend})
 				}
 			}
 		}
@@ -3613,16 +3847,16 @@ func executeSubmissionDecision(
 	}
 
 	for _, p := range promoted {
-		var oldPrev, oldBlob string
+		var oldPrev, oldBlob, oldBackend string
 		if qErr := tx.QueryRow(ctx, `
-			SELECT preview_key, blob_key FROM livery_items
+			SELECT preview_key, blob_key, storage_backend FROM livery_items
 			WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-		`, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType).Scan(&oldPrev, &oldBlob); qErr == nil {
+		`, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType).Scan(&oldPrev, &oldBlob, &oldBackend); qErr == nil {
 			if oldPrev != "" && oldPrev != p.newPreviewKey {
-				oldKeysToDelete = append(oldKeysToDelete, oldPrev)
+				oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: oldPrev, backend: oldBackend})
 			}
 			if oldBlob != "" && oldBlob != p.newBlobKey {
-				oldKeysToDelete = append(oldKeysToDelete, oldBlob)
+				oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: oldBlob, backend: oldBackend})
 			}
 		}
 
@@ -3661,7 +3895,15 @@ func executeSubmissionDecision(
 		}
 
 		// Ensure pack cover_key points to a valid live item preview (especially if cover slot was deleted or replaced).
-		coverMissingOrDeleted := existingCoverKey == "" || slices.Contains(oldKeysToDelete, existingCoverKey)
+		coverMissingOrDeleted := existingCoverKey == ""
+		if !coverMissingOrDeleted {
+			for _, ok := range oldKeysToDelete {
+				if ok.key == existingCoverKey {
+					coverMissingOrDeleted = true
+					break
+				}
+			}
+		}
 		var fallbackPrev, fallbackBackend string
 		if coverMissingOrDeleted {
 			_ = tx.QueryRow(ctx, `
@@ -3670,6 +3912,9 @@ func executeSubmissionDecision(
 				ORDER BY sort_order ASC, era ASC, team_id ASC, slot_type ASC
 				LIMIT 1
 			`, packID).Scan(&fallbackPrev, &fallbackBackend)
+			if fallbackPrev != "" {
+				coverKeyForWarm = fallbackPrev
+			}
 		}
 
 		descUpdate := meta.DescriptionProvided || meta.Description != ""
@@ -3741,20 +3986,68 @@ func executeSubmissionDecision(
 		return http.StatusInternalServerError, "提交审核上架事务失败", nil
 	}
 
-	// Best-effort cleanup of staging objects, proof screenshots, expired drafts, and replaced item blobs.
+	// Best-effort parallel cleanup: local Garage staging objects clean quickly (~20ms);
+	// any remote OSS/R2 deletions for replaced items run asynchronously so approval returns immediately.
+	var localCleanupTargets, remoteCleanupTargets []keyBackendPair
+	classifyCleanup := func(pair keyBackendPair) {
+		if pair.key == "" {
+			return
+		}
+		if pair.backend == "" || pair.backend == "garage" {
+			localCleanupTargets = append(localCleanupTargets, pair)
+		} else {
+			remoteCleanupTargets = append(remoteCleanupTargets, pair)
+		}
+	}
 	for _, s := range staged {
-		service.DeleteLiveryObject(context.Background(), pool, garage, s.PreviewKey)
-		service.DeleteLiveryObject(context.Background(), pool, garage, s.BlobKey)
+		classifyCleanup(keyBackendPair{key: s.PreviewKey, backend: s.StorageBackend})
+		classifyCleanup(keyBackendPair{key: s.BlobKey, backend: s.StorageBackend})
 	}
 	for _, pr := range proofs {
-		service.DeleteLiveryObject(context.Background(), pool, garage, pr.FullKey)
-		service.DeleteLiveryObject(context.Background(), pool, garage, pr.ThumbKey)
+		classifyCleanup(keyBackendPair{key: pr.FullKey, backend: pr.StorageBackend})
+		classifyCleanup(keyBackendPair{key: pr.ThumbKey, backend: pr.StorageBackend})
 	}
-	for _, oldK := range oldKeysToDelete {
-		service.DeleteLiveryObject(context.Background(), pool, garage, oldK)
+	for _, okPair := range oldKeysToDelete {
+		classifyCleanup(okPair)
 	}
 	for _, expK := range expiredDraftKeys {
-		service.DeleteLiveryObject(context.Background(), pool, garage, expK)
+		classifyCleanup(keyBackendPair{key: expK, backend: "garage"})
+	}
+
+	deleteBatch := func(targets []keyBackendPair) {
+		var cleanWg sync.WaitGroup
+		sem := make(chan struct{}, min(12, len(targets)))
+		for _, tgt := range targets {
+			cleanWg.Add(1)
+			go func(item keyBackendPair) {
+				defer cleanWg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, item.key, item.backend)
+			}(tgt)
+		}
+		cleanWg.Wait()
+	}
+	if len(localCleanupTargets) > 0 {
+		deleteBatch(localCleanupTargets)
+	}
+	if len(remoteCleanupTargets) > 0 {
+		go deleteBatch(remoteCleanupTargets)
+	}
+
+	var r2WarmKeys []string
+	for _, p := range promoted {
+		if p.newBackend == service.LiveryStorageModeR2 {
+			r2WarmKeys = append(r2WarmKeys, p.newPreviewKey, p.newBlobKey)
+		}
+	}
+	service.EnqueueLiveryPublishWarmupWithCover(pool, coverKeyForWarm, r2WarmKeys)
+	if isR2Mode && garage != nil {
+		go func() {
+			pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			_ = service.PruneGarageHotMirrorIfNeeded(pCtx, pool, garage, service.DefaultMaxHotGarageMirrorBytes)
+		}()
 	}
 
 	return http.StatusOK, "", gin.H{

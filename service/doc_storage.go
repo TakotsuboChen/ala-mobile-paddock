@@ -27,9 +27,7 @@ var (
 	ErrDocAssetDisallowed    = errors.New("不允许上传可执行脚本或 HTML 页面类型文件")
 )
 
-var docAssetHTTPClient = &http.Client{
-	Timeout: 120 * time.Second,
-}
+var docAssetHTTPClient = newPooledStorageHTTPClient(120*time.Second, false)
 
 var blockedAssetExts = map[string]struct{}{
 	".html": {}, ".htm": {}, ".xhtml": {}, ".shtml": {},
@@ -259,7 +257,7 @@ func (g *GarageConfig) OpenObjectStream(ctx context.Context, key string) (io.Rea
 	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		g.KeyID, scope, signedHdrs, sig))
 
-	resp, err := docAssetHTTPClient.Do(req)
+	resp, err := garageStreamHTTPClient.Do(req)
 	if err != nil {
 		return nil, "", 0, err
 	}

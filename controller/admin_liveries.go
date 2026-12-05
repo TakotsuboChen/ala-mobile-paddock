@@ -215,17 +215,32 @@ func ApiAdminLiveriesPacksList(pool *pgxpool.Pool) gin.HandlerFunc {
 		limArg := addArg(limit)
 		offArg := addArg(offset)
 		rows, err := pool.Query(ctx, fmt.Sprintf(`
-			SELECT p.id, p.category, p.pack_kind, p.era, p.season_year, p.gp_id,
-			       COALESCE(g.gp_name, ''), p.title, p.cover_key, p.cover_backend,
-			       p.bundle_version, p.download_count, COALESCE(u.username, ''),
-			       COALESCE((SELECT COUNT(*) FROM livery_items i WHERE i.pack_id = p.id), 0)::int AS item_count,
-			       p.updated_at
-			FROM livery_packs p
-			LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
-			LEFT JOIN users u ON u.id = p.owner_user_id
-			%s
-			ORDER BY p.updated_at DESC
-			LIMIT %s OFFSET %s
+			WITH paged AS (
+				SELECT p.id, p.category, p.pack_kind, p.era, p.season_year, p.gp_id,
+				       COALESCE(g.gp_name, '') AS gp_name, p.title, p.cover_key, p.cover_backend,
+				       p.bundle_version, p.download_count, COALESCE(u.username, '') AS owner_username,
+				       p.updated_at
+				FROM livery_packs p
+				LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
+				LEFT JOIN users u ON u.id = p.owner_user_id
+				%s
+				ORDER BY p.updated_at DESC
+				LIMIT %s OFFSET %s
+			),
+			item_counts AS (
+				SELECT i.pack_id, COUNT(*)::int AS item_count
+				FROM livery_items i
+				INNER JOIN paged pg ON pg.id = i.pack_id
+				GROUP BY i.pack_id
+			)
+			SELECT pg.id, pg.category, pg.pack_kind, pg.era, pg.season_year, pg.gp_id,
+			       pg.gp_name, pg.title, pg.cover_key, pg.cover_backend,
+			       pg.bundle_version, pg.download_count, pg.owner_username,
+			       COALESCE(ic.item_count, 0),
+			       pg.updated_at
+			FROM paged pg
+			LEFT JOIN item_counts ic ON ic.pack_id = pg.id
+			ORDER BY pg.updated_at DESC
 		`, whereSQL, limArg, offArg), args...)
 		if err != nil {
 			common.ApiError(c, http.StatusInternalServerError, "查询在架涂装失败")
@@ -233,6 +248,7 @@ func ApiAdminLiveriesPacksList(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		defer rows.Close()
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		items := make([]gin.H, 0, limit)
 		for rows.Next() {
 			var id uuid.UUID
@@ -254,7 +270,7 @@ func ApiAdminLiveriesPacksList(pool *pgxpool.Pool) gin.HandlerFunc {
 				"gp_id":          gpID,
 				"gp_name":        gpName,
 				"title":          title,
-				"cover_url":      service.LiveryPreviewURL(ctx, pool, coverKey, coverBackend),
+				"cover_url":      urlResolver.PreviewURL(coverKey, coverBackend),
 				"bundle_version": bundleVer,
 				"download_count": dlCount,
 				"owner_username": ownerName,
@@ -300,6 +316,7 @@ func ApiAdminLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		defer rows.Close()
 
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		items := make([]gin.H, 0, 16)
 		for rows.Next() {
 			var iid uuid.UUID
@@ -325,7 +342,7 @@ func ApiAdminLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				"paint_metallic":  pM,
 				"finish_matte":    fM,
 				"canonical_name":  canon,
-				"preview_url":     service.LiveryPreviewURL(ctx, pool, prevKey, backend),
+				"preview_url":     urlResolver.PreviewURL(prevKey, backend),
 				"item_version":    itemVer,
 				"author_username": author,
 				"updated_at":      common.FormatBeijing(upd),
@@ -362,27 +379,33 @@ func ApiAdminLiveryPackDelete(pool *pgxpool.Pool, garage *service.GarageConfig) 
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var title, coverKey string
-		if err := tx.QueryRow(ctx, `SELECT title, cover_key FROM livery_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&title, &coverKey); err != nil {
+		type keyBackendPair struct {
+			key     string
+			backend string
+		}
+		var title, coverKey, coverBackend string
+		if err := tx.QueryRow(ctx, `SELECT title, cover_key, cover_backend FROM livery_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&title, &coverKey, &coverBackend); err != nil {
 			common.ApiError(c, http.StatusNotFound, "涂装包不存在")
 			return
 		}
 
-		rows, _ := tx.Query(ctx, `SELECT preview_key, blob_key FROM livery_items WHERE pack_id = $1`, packID)
-		var keysToDelete []string
+		rows, _ := tx.Query(ctx, `SELECT preview_key, blob_key, storage_backend FROM livery_items WHERE pack_id = $1`, packID)
+		var keysToDelete []keyBackendPair
 		if coverKey != "" {
-			keysToDelete = append(keysToDelete, coverKey)
+			keysToDelete = append(keysToDelete, keyBackendPair{key: coverKey, backend: coverBackend})
 		}
 		if rows != nil {
 			for rows.Next() {
-				var pk, bk string
-				if err := rows.Scan(&pk, &bk); err == nil {
-					keysToDelete = append(keysToDelete, pk, bk)
+				var pk, bk, sb string
+				if err := rows.Scan(&pk, &bk, &sb); err == nil {
+					keysToDelete = append(keysToDelete, keyBackendPair{key: pk, backend: sb}, keyBackendPair{key: bk, backend: sb})
 				}
 			}
 			rows.Close()
 		}
-		keysToDelete = append(keysToDelete, expireAffectedDraftsTx(ctx, tx, &packID, "", nil, nil, nil, true)...)
+		for _, k := range expireAffectedDraftsTx(ctx, tx, &packID, "", nil, nil, nil, true) {
+			keysToDelete = append(keysToDelete, keyBackendPair{key: k, backend: ""})
+		}
 
 		if _, err := tx.Exec(ctx, `DELETE FROM livery_packs WHERE id = $1`, packID); err != nil {
 			common.ApiError(c, http.StatusInternalServerError, "下架涂装失败")
@@ -396,7 +419,7 @@ func ApiAdminLiveryPackDelete(pool *pgxpool.Pool, garage *service.GarageConfig) 
 		}
 
 		for _, k := range keysToDelete {
-			service.DeleteLiveryObject(context.Background(), pool, garage, k)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, k.key, k.backend)
 		}
 		common.ApiSuccessMessage(c, "涂装已下架并清理存储对象", nil)
 	}
@@ -424,11 +447,11 @@ func ApiAdminLiveryPackItemDelete(pool *pgxpool.Pool, garage *service.GarageConf
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var prevKey, blobKey, canon string
+		var prevKey, blobKey, itemBackend, canon string
 		err = tx.QueryRow(ctx, `
 			DELETE FROM livery_items WHERE id = $1 AND pack_id = $2
-			RETURNING preview_key, blob_key, canonical_name
-		`, itemID, packID).Scan(&prevKey, &blobKey, &canon)
+			RETURNING preview_key, blob_key, storage_backend, canonical_name
+		`, itemID, packID).Scan(&prevKey, &blobKey, &itemBackend, &canon)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.ApiError(c, http.StatusNotFound, "涂装子项不存在")
 			return
@@ -472,8 +495,8 @@ func ApiAdminLiveryPackItemDelete(pool *pgxpool.Pool, garage *service.GarageConf
 			return
 		}
 
-		service.DeleteLiveryObject(context.Background(), pool, garage, prevKey)
-		service.DeleteLiveryObject(context.Background(), pool, garage, blobKey)
+		service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, prevKey, itemBackend)
+		service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, blobKey, itemBackend)
 		for _, k := range expiredDraftKeys {
 			service.DeleteLiveryObject(context.Background(), pool, garage, k)
 		}

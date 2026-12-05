@@ -30,6 +30,7 @@ import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as AuthenticatedDashboardOverviewRouteImport } from './routes/_authenticated/dashboard/overview'
 import { Route as AuthenticatedSystemSettingsIndexRouteImport } from './routes/_authenticated/system-settings/index'
 import { Route as AuthenticatedSystemSettingsBotRulesRouteImport } from './routes/_authenticated/system-settings/bot-rules'
+import { Route as AuthenticatedSystemSettingsLiveryStorageRouteImport } from './routes/_authenticated/system-settings/livery-storage'
 import { Route as AuthenticatedSystemSettingsOssRouteImport } from './routes/_authenticated/system-settings/oss'
 import { Route as AuthenticatedSystemSettingsQqBotRouteImport } from './routes/_authenticated/system-settings/qq-bot'
 import { Route as AuthenticatedSystemSettingsSiteRouteImport } from './routes/_authenticated/system-settings/site'
@@ -144,6 +145,12 @@ const AuthenticatedSystemSettingsBotRulesRoute =
     path: '/system-settings/bot-rules',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedSystemSettingsLiveryStorageRoute =
+  AuthenticatedSystemSettingsLiveryStorageRouteImport.update({
+    id: '/system-settings/livery-storage',
+    path: '/system-settings/livery-storage',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSystemSettingsOssRoute =
   AuthenticatedSystemSettingsOssRouteImport.update({
     id: '/system-settings/oss',
@@ -195,6 +202,7 @@ export interface FileRoutesByFullPath {
   '/docs/': typeof DocsIndexRoute
   '/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
+  '/system-settings/livery-storage': typeof AuthenticatedSystemSettingsLiveryStorageRoute
   '/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
   '/system-settings/qq-bot': typeof AuthenticatedSystemSettingsQqBotRoute
   '/system-settings/site': typeof AuthenticatedSystemSettingsSiteRoute
@@ -222,6 +230,7 @@ export interface FileRoutesByTo {
   '/docs': typeof DocsIndexRoute
   '/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
+  '/system-settings/livery-storage': typeof AuthenticatedSystemSettingsLiveryStorageRoute
   '/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
   '/system-settings/qq-bot': typeof AuthenticatedSystemSettingsQqBotRoute
   '/system-settings/site': typeof AuthenticatedSystemSettingsSiteRoute
@@ -251,6 +260,7 @@ export interface FileRoutesById {
   '/docs/': typeof DocsIndexRoute
   '/_authenticated/dashboard/overview': typeof AuthenticatedDashboardOverviewRoute
   '/_authenticated/system-settings/bot-rules': typeof AuthenticatedSystemSettingsBotRulesRoute
+  '/_authenticated/system-settings/livery-storage': typeof AuthenticatedSystemSettingsLiveryStorageRoute
   '/_authenticated/system-settings/oss': typeof AuthenticatedSystemSettingsOssRoute
   '/_authenticated/system-settings/qq-bot': typeof AuthenticatedSystemSettingsQqBotRoute
   '/_authenticated/system-settings/site': typeof AuthenticatedSystemSettingsSiteRoute
@@ -280,6 +290,7 @@ export interface FileRouteTypes {
     | '/docs/'
     | '/dashboard/overview'
     | '/system-settings/bot-rules'
+    | '/system-settings/livery-storage'
     | '/system-settings/oss'
     | '/system-settings/qq-bot'
     | '/system-settings/site'
@@ -307,6 +318,7 @@ export interface FileRouteTypes {
     | '/docs'
     | '/dashboard/overview'
     | '/system-settings/bot-rules'
+    | '/system-settings/livery-storage'
     | '/system-settings/oss'
     | '/system-settings/qq-bot'
     | '/system-settings/site'
@@ -335,6 +347,7 @@ export interface FileRouteTypes {
     | '/docs/'
     | '/_authenticated/dashboard/overview'
     | '/_authenticated/system-settings/bot-rules'
+    | '/_authenticated/system-settings/livery-storage'
     | '/_authenticated/system-settings/oss'
     | '/_authenticated/system-settings/qq-bot'
     | '/_authenticated/system-settings/site'
@@ -506,6 +519,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSystemSettingsBotRulesRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/system-settings/livery-storage': {
+      id: '/_authenticated/system-settings/livery-storage'
+      path: '/system-settings/livery-storage'
+      fullPath: '/system-settings/livery-storage'
+      preLoaderRoute: typeof AuthenticatedSystemSettingsLiveryStorageRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/system-settings/oss': {
       id: '/_authenticated/system-settings/oss'
       path: '/system-settings/oss'
@@ -554,6 +574,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedDashboardOverviewRoute: typeof AuthenticatedDashboardOverviewRoute
   AuthenticatedSystemSettingsBotRulesRoute: typeof AuthenticatedSystemSettingsBotRulesRoute
+  AuthenticatedSystemSettingsLiveryStorageRoute: typeof AuthenticatedSystemSettingsLiveryStorageRoute
   AuthenticatedSystemSettingsOssRoute: typeof AuthenticatedSystemSettingsOssRoute
   AuthenticatedSystemSettingsQqBotRoute: typeof AuthenticatedSystemSettingsQqBotRoute
   AuthenticatedSystemSettingsSiteRoute: typeof AuthenticatedSystemSettingsSiteRoute
@@ -573,6 +594,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDashboardOverviewRoute: AuthenticatedDashboardOverviewRoute,
   AuthenticatedSystemSettingsBotRulesRoute:
     AuthenticatedSystemSettingsBotRulesRoute,
+  AuthenticatedSystemSettingsLiveryStorageRoute:
+    AuthenticatedSystemSettingsLiveryStorageRoute,
   AuthenticatedSystemSettingsOssRoute: AuthenticatedSystemSettingsOssRoute,
   AuthenticatedSystemSettingsQqBotRoute: AuthenticatedSystemSettingsQqBotRoute,
   AuthenticatedSystemSettingsSiteRoute: AuthenticatedSystemSettingsSiteRoute,

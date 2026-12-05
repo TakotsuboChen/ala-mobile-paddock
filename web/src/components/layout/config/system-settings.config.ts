@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next'
 import {
   Activity,
   Bot,
+  CloudCog,
   Database,
   Info,
   MessageSquareCode,
@@ -41,6 +42,11 @@ export function getSystemSettingsNavGroups(t: TFunction): NavGroup[] {
           title: t('Object Storage & OSS'),
           icon: Database,
           url: '/system-settings/oss',
+        },
+        {
+          title: t('Livery R2 & CDN'),
+          icon: CloudCog,
+          url: '/system-settings/livery-storage',
         },
         {
           title: t('System Info'),

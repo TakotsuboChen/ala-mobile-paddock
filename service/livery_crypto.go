@@ -128,16 +128,13 @@ func ProcessAndEncryptLiveryPNG(slotType string, raw []byte) (*LiveryProcessedIm
 	}, nil
 }
 
-// RenderPreview256 renders a square 256x256 JPEG preview against a dark slate backdrop.
+// RenderPreview256 renders a square 256x256 JPEG preview against a dark slate backdrop in a single scale pass.
 func RenderPreview256(src image.Image) ([]byte, error) {
 	dst := image.NewRGBA(image.Rect(0, 0, LiveryPreviewEdge, LiveryPreviewEdge))
 	// Dark slate backdrop highlights white helmets, bright sponsor decals and metallics cleanly.
 	bg := color.RGBA{R: 28, G: 30, B: 38, A: 255}
 	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: bg}, image.Point{}, draw.Src)
-
-	scaled := image.NewNRGBA(image.Rect(0, 0, LiveryPreviewEdge, LiveryPreviewEdge))
-	xdraw.BiLinear.Scale(scaled, scaled.Bounds(), src, src.Bounds(), xdraw.Over, nil)
-	draw.Draw(dst, dst.Bounds(), scaled, image.Point{}, draw.Over)
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Over, nil)
 
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: liveryPreviewQuality}); err != nil {

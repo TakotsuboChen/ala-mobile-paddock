@@ -37,11 +37,37 @@ func (e embedFileSystem) Exists(_ string, path string) bool {
 	return !info.IsDir()
 }
 
+func isBinaryStreamingAPIPath(p string) bool {
+	if strings.HasPrefix(p, "/v1/avatar/") || p == "/v1/me/avatar" ||
+		strings.HasPrefix(p, "/v1/liveries/blobs/") ||
+		strings.HasPrefix(p, "/api/public/docs/assets/") ||
+		strings.HasPrefix(p, "/api/public/liveries/previews/") ||
+		p == "/api/public/logo" {
+		return true
+	}
+	if strings.HasPrefix(p, "/v1/liveries/submissions/") ||
+		strings.HasPrefix(p, "/v1/liveries/mod/submissions/") ||
+		strings.HasPrefix(p, "/api/paddock/liveries/submissions/") {
+		return strings.Contains(p, "/preview/") || strings.Contains(p, "/proofs/") || strings.Contains(p, "/trial-blob/")
+	}
+	return false
+}
+
 // SetupRouter initializes Gin with Paddock mobile routes, bot webhooks, admin APIs, and NewAPI SPA static server.
 func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed.FS, webDistSubdir string) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(middleware.RequestLogger())
+
+	apiCompress := gzip.Gzip(gzip.DefaultCompression)
+	r.Use(func(c *gin.Context) {
+		p := c.Request.URL.Path
+		if (strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/api/")) && !isBinaryStreamingAPIPath(p) {
+			apiCompress(c)
+			return
+		}
+		c.Next()
+	})
 
 	// Mobile APIs (/v1/*)
 	v1 := r.Group("/v1")
@@ -179,6 +205,16 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 				paddock.POST("/oss/test", controller.ApiAdminOSSTest(pool))
 				paddock.POST("/oss/migrate", controller.ApiAdminOSSMigrateStart(pool, garage))
 				paddock.GET("/oss/migrate/status", controller.ApiAdminOSSMigrateStatus(pool))
+
+				paddock.GET("/settings/livery-storage", controller.ApiAdminSettingsLiveryStorageGet(pool))
+				paddock.PUT("/settings/livery-storage", controller.ApiAdminSettingsLiveryStorageUpdate(pool))
+				paddock.POST("/livery-storage/test", controller.ApiAdminLiveryStorageTest(pool))
+				paddock.POST("/livery-storage/migrate", controller.ApiAdminLiveryR2MigrateStart(pool, garage))
+				paddock.GET("/livery-storage/migrate/status", controller.ApiAdminLiveryR2MigrateStatus())
+				paddock.POST("/livery-storage/cleanup-garage", controller.ApiAdminLiveryGarageCleanupStart(pool, garage))
+				paddock.GET("/livery-storage/cleanup-garage/status", controller.ApiAdminLiveryGarageCleanupStatus())
+				paddock.POST("/livery-storage/warmup", controller.ApiAdminLiveryCDNWarmupStart(pool))
+				paddock.GET("/livery-storage/warmup/status", controller.ApiAdminLiveryCDNWarmupStatus())
 
 				paddock.GET("/docs", controller.ApiAdminDocsList(pool))
 				paddock.POST("/docs", controller.ApiAdminDocCreate(pool))

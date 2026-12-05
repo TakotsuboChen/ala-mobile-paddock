@@ -44,6 +44,7 @@ export function CommandMenu() {
       { label: t('Telegram Bot'), to: '/system-settings/telegram-bot', icon: Bot, group: '系统设置' },
       { label: t('Bot Rules'), to: '/system-settings/bot-rules', icon: Activity, group: '系统设置' },
       { label: t('Object Storage & OSS'), to: '/system-settings/oss', icon: Database, group: '系统设置' },
+      { label: t('Livery R2 & CDN'), to: '/system-settings/livery-storage', icon: Database, group: '系统设置' },
       { label: t('Security'), to: '/security', icon: ShieldCheck, group: '账号与安全' },
     ],
     [t]
