@@ -11,6 +11,12 @@
 ## [Unreleased] - 2026-12-06（随 2.0.0 上线补丁，保持版本号 2.0.0）
 
 ### Added
+- **涂装系统 v4：下载流量配额、赞助证明提额、异步全网缓存上架与撤回裁决体系**（`0026_livery_v4_quota_async_claims.sql`、`service/{livery_quota,cdn_warmup,livery_crypto}.go`、`controller/{mobile_liveries,livery_feedbacks,admin_livery_storage,livery_v4_integration_test,livery_highload_stress_test}.go`、`web/src/features/{liveries/admin-liveries-page,system-settings/livery-storage}.tsx`）：
+  - **月度下载流量配额与赞助永久提额**：默认 200 MB/月基础流量 + 每过审含文件涂装贡献 +20 MB/月 + 每赞助 1 元 +20 MB/月永久加成（精确到分四舍五入），按北京时间每月 1 日 00:00 重置，审核员无限流量；新增 `/v1/liveries/quota`、`/v1/liveries/sponsor-proofs`、`/v1/liveries/feedbacks/:id/proofs/:proof_id` 与管理端可调规则（`livery_monthly_base_quota_mb` / `livery_contrib_bonus_mb` / `livery_sponsor_bonus_mb_per_yuan`）。
+  - **异步 `publishing` 全网 25-VIP 缓存闸门**：审批通过先进入 `publishing`（「审核通过，正在缓存」，市场隐藏）并后台运行 R2 PUT + `NationwidePublishWarmSession`（Stage 1 健康节点 L2 种子故障转移 → Stage 2 封面/预览优先队列以 10 worker / 80ms 节奏推完全国 ~25 个三网单播 VIP + `deadVIPStrikeThreshold=3` 死节点熔断 + `EnqueueLiveryPublishWarmupTargets` 异步补温）完毕后方切换 `'approved'` 上架。
+  - **原创撤回重编与反馈认领/裁决完善**：新增原创作者撤回下架（`POST /v1/liveries/packs/:id/withdraw`，`save_to_draft` 自动置 `skip_proof_requirement=true`）、反馈认领互斥机制（`uq_livery_feedbacks_one_claim_per_mod` + 超时自动释放）及审核直接下架单贡献者/原创包处罚门槛。
+  - 新增高并发抗死锁端到端全网压测 `TestLiveryHighLoadEndToEndNationwideSimulation` 与 `TestNationwidePublishWarmSession_HighLoadPriorityDeadVIPAndSeedFailover`。
+
 - **涂装 Cloudflare R2 私有源站与 EdgeOne CDN 分域分发体系**（`0025_livery_r2_backend.sql`、`service/{r2,cdn_auth,cdn_warmup,livery_storage,livery_publish_sync,livery_r2_migrate}.go`、`controller/{admin_livery_storage,mobile_liveries}.go`、`web/src/features/system-settings/livery-storage.tsx`）：
   - 新增 R2 私有 S3v4 客户端、`.aliv` 独立加速域名（`livery_blob_public_base`）与 Type-A 临时鉴权（`none`/`tencent`/`aliyun`/`doge`）、管理台 `/system-settings/livery-storage` 自检与两阶段零感存量迁移。
   - 上传暂存与审核图留存本地 Garage；审批 `Approve` 开启 16 并发 Fail-Closed 直写 R2 并流水线重叠执行 `CoreShieldWarmSession` 预热代表性电信 VIP，事务提交前完成上层共享缓存预热，提交后后台 25-VIP 扩温与定期保活。
