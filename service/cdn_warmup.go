@@ -22,6 +22,8 @@ import (
 
 const (
 	warmupMaxWorkers        = 6
+	warmupPublishWorkers    = 10
+	warmupPublishSeedSem    = 8
 	warmupRequestBodyLimit  = 16 * 1024 * 1024
 	warmupVIPCacheTTL       = 10 * time.Minute
 	warmupKeepAliveInterval = 2 * time.Hour
@@ -30,9 +32,14 @@ const (
 )
 
 var (
-	warmupPacingInterval  = 95 * time.Millisecond
+	warmupPaceCfgMu       sync.Mutex
+	warmupPacingInterval  = 80 * time.Millisecond
 	warmupRetry429Delay   = 2 * time.Second
 	ecsResolveURLOverride func(ctx context.Context, host string) ([]string, error)
+
+	globalWarmPaceMu     sync.Mutex
+	globalWarmNextSlot   time.Time
+	activePublishWarmups atomic.Int64
 
 	ecsDiscoveryHTTPClient = &http.Client{
 		Timeout: 4 * time.Second,
@@ -47,6 +54,72 @@ var (
 	cdnVIPCacheMu sync.Mutex
 	cdnVIPCache   = make(map[string]cachedHostVIPs)
 )
+
+// IsPublishWarmupActive reports whether an approval publish warmup gate is currently running.
+func IsPublishWarmupActive() bool {
+	return activePublishWarmups.Load() > 0
+}
+
+// ActivePublishWarmupCount returns the number of concurrent approval publish warmup gates currently active.
+func ActivePublishWarmupCount() int64 {
+	return activePublishWarmups.Load()
+}
+
+func getWarmupPacingInterval() time.Duration {
+	warmupPaceCfgMu.Lock()
+	d := warmupPacingInterval
+	warmupPaceCfgMu.Unlock()
+	if d <= 0 {
+		return time.Millisecond
+	}
+	return d
+}
+
+func getWarmupRetryDelay() time.Duration {
+	warmupPaceCfgMu.Lock()
+	d := warmupRetry429Delay
+	warmupPaceCfgMu.Unlock()
+	if d <= 0 {
+		return time.Millisecond
+	}
+	return d
+}
+
+func resetGlobalWarmupPace() {
+	globalWarmPaceMu.Lock()
+	globalWarmNextSlot = time.Time{}
+	globalWarmPaceMu.Unlock()
+}
+
+// waitGlobalWarmupPace paces every EdgeOne warmup request across the process (~12.5 req/s = 125 req/10s)
+// so concurrent publish gates, retries, and background sweeps stay safely below EdgeOne's 150req/10s limit.
+func waitGlobalWarmupPace(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	interval := getWarmupPacingInterval()
+	globalWarmPaceMu.Lock()
+	now := time.Now()
+	slot := globalWarmNextSlot
+	if slot.Before(now) {
+		slot = now
+	}
+	globalWarmNextSlot = slot.Add(interval)
+	globalWarmPaceMu.Unlock()
+
+	wait := time.Until(slot)
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 type cachedHostVIPs struct {
 	vips      []string
@@ -142,6 +215,12 @@ var chinaECSSubnets = []string{
 	"125.72.1.1/24",    // QH-CT
 	"219.243.200.1/24", // XZ-CT
 	"114.114.114.114/24", // Public-114
+	"120.236.1.1/24",     // SZ-CM
+	"183.60.1.1/24",      // GD-CT2
+	"180.168.1.1/24",     // SH-CT2
+	"114.242.1.1/24",     // BJ-CT2
+	"180.101.1.1/24",     // JS-CT2
+	"223.95.1.1/24",      // ZJ-CM2
 }
 
 // LiveryCDNWarmupTask tracks manual full-library multi-VIP edge pre-warming from the admin console.
@@ -157,13 +236,20 @@ var (
 	cdnPublishWarmMu      sync.Mutex
 	cdnPublishWarmPending int32
 	cdnPublishExecMu      sync.Mutex
+	cdnPublishBgWg        sync.WaitGroup
 )
 
-// ResetCDNVIPCacheForTest clears cached DNS ECS VIP discovery results (intended for tests).
+// WaitBackgroundPublishWarmupsForTest waits for all background publish warmup goroutines to exit cleanly.
+func WaitBackgroundPublishWarmupsForTest() {
+	cdnPublishBgWg.Wait()
+}
+
+// ResetCDNVIPCacheForTest clears cached DNS ECS VIP discovery results and resets global pacing (intended for tests).
 func ResetCDNVIPCacheForTest() {
 	cdnVIPCacheMu.Lock()
 	cdnVIPCache = make(map[string]cachedHostVIPs)
 	cdnVIPCacheMu.Unlock()
+	resetGlobalWarmupPace()
 }
 
 // SetCDNWarmupTestOverrides swaps ECS VIP lookup and pacing intervals in tests, returning a restore closure.
@@ -171,6 +257,7 @@ func SetCDNWarmupTestOverrides(
 	lookup func(ctx context.Context, host string) ([]string, error),
 	paceInterval, retryDelay time.Duration,
 ) func() {
+	warmupPaceCfgMu.Lock()
 	prevLookup := ecsResolveURLOverride
 	prevPace := warmupPacingInterval
 	prevRetry := warmupRetry429Delay
@@ -181,11 +268,14 @@ func SetCDNWarmupTestOverrides(
 	if retryDelay > 0 {
 		warmupRetry429Delay = retryDelay
 	}
+	warmupPaceCfgMu.Unlock()
 	ResetCDNVIPCacheForTest()
 	return func() {
+		warmupPaceCfgMu.Lock()
 		ecsResolveURLOverride = prevLookup
 		warmupPacingInterval = prevPace
 		warmupRetry429Delay = prevRetry
+		warmupPaceCfgMu.Unlock()
 		ResetCDNVIPCacheForTest()
 	}
 }
@@ -328,21 +418,28 @@ func DiscoverCDNVIPs(ctx context.Context, cdnHost string) ([]string, error) {
 
 	var vips []string
 	var err error
-	if ecsResolveURLOverride != nil {
-		vips, err = ecsResolveURLOverride(ctx, hostOnly)
+	warmupPaceCfgMu.Lock()
+	override := ecsResolveURLOverride
+	warmupPaceCfgMu.Unlock()
+	if override != nil {
+		vips, err = override(ctx, hostOnly)
 	} else {
 		vips, err = queryAliDNSECSVIPs(ctx, hostOnly)
-	}
-	if err != nil || len(vips) == 0 {
-		addrs, lErr := net.DefaultResolver.LookupIPAddr(ctx, hostOnly)
+		// Always merge local resolver IPs so the VPS host's own nearby edge VIP is guaranteed included.
+		localCtx, localCancel := context.WithTimeout(ctx, 1*time.Second)
+		addrs, lErr := net.DefaultResolver.LookupIPAddr(localCtx, hostOnly)
+		localCancel()
 		if lErr == nil {
 			for _, a := range addrs {
-				if v4 := a.IP.To4(); v4 != nil {
+				if v4 := a.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
 					vips = appendUniqueVIP(vips, v4.String())
 				}
 			}
-		} else if err == nil {
+		} else if err == nil && len(vips) == 0 {
 			err = lErr
+		}
+		if len(vips) > 0 {
+			slices.Sort(vips)
 		}
 	}
 	if len(vips) == 0 {
@@ -478,7 +575,7 @@ func newPinnedVIPClient(baseURL, vip string) (*vipHTTPClientEntry, error) {
 		targetAddr = net.JoinHostPort(vip, port)
 	}
 	sniHost := u.Hostname()
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 
 	tr := &http.Transport{
 		Proxy: nil, // Never send EdgeOne mainland VIP warming traffic through container HTTPS_PROXY.
@@ -491,14 +588,14 @@ func newPinnedVIPClient(baseURL, vip string) (*vipHTTPClientEntry, error) {
 		MaxIdleConns:          4,
 		MaxIdleConnsPerHost:   2,
 		IdleConnTimeout:       20 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
 	return &vipHTTPClientEntry{
 		vip: vip,
 		client: &http.Client{
-			Timeout:   60 * time.Second,
+			Timeout:   45 * time.Second,
 			Transport: tr,
 		},
 		transport: tr,
@@ -534,8 +631,11 @@ func DiscoverCoreShieldVIPs(ctx context.Context, cdnHost string) ([]string, erro
 	if hostOnly == "" {
 		return nil, errors.New("CDN 域名为空")
 	}
-	if ecsResolveURLOverride != nil {
-		vips, err := ecsResolveURLOverride(ctx, hostOnly)
+	warmupPaceCfgMu.Lock()
+	override := ecsResolveURLOverride
+	warmupPaceCfgMu.Unlock()
+	if override != nil {
+		vips, err := override(ctx, hostOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -589,14 +689,12 @@ func DiscoverCoreShieldVIPs(ctx context.Context, cdnHost string) ([]string, erro
 // CoreShieldWarmSession overlaps EdgeOne shared-shield warming concurrently with R2 uploads so
 // newly approved packs return EO-Cache-Status=HIT across China CT/CU/CM from t=0 without touching VPS egress.
 type CoreShieldWarmSession struct {
-	cfg      *LiveryStorageConfig
-	clients  map[string]*vipHTTPClientEntry
-	vipsBy   map[string][]string
-	jobs     chan warmupProbeTarget
-	paceStop chan struct{}
-	paceDone chan struct{}
-	wg       sync.WaitGroup
-	closed   atomic.Bool
+	cfg     *LiveryStorageConfig
+	clients map[string]*vipHTTPClientEntry
+	vipsBy  map[string][]string
+	jobs    chan warmupProbeTarget
+	wg      sync.WaitGroup
+	closed  atomic.Bool
 }
 
 // NewCoreShieldWarmSession starts a paced worker pool pinned to 1-2 core EdgeOne shield VIPs.
@@ -641,49 +739,11 @@ func NewCoreShieldWarmSession(ctx context.Context, cfg *LiveryStorageConfig, buf
 		return nil
 	}
 
-	paceInterval := warmupPacingInterval
-	if paceInterval <= 0 {
-		paceInterval = time.Millisecond
-	}
-	paceCh := make(chan struct{})
-	paceStop := make(chan struct{})
-	paceDone := make(chan struct{})
-	go func() {
-		defer close(paceDone)
-		ticker := time.NewTicker(paceInterval)
-		defer ticker.Stop()
-		select {
-		case paceCh <- struct{}{}:
-		case <-paceStop:
-			return
-		case <-ctx.Done():
-			return
-		}
-		for {
-			select {
-			case <-paceStop:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				select {
-				case paceCh <- struct{}{}:
-				case <-paceStop:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-	}()
-
 	s := &CoreShieldWarmSession{
-		cfg:      cfg,
-		clients:  clients,
-		vipsBy:   vipsBy,
-		jobs:     make(chan warmupProbeTarget, max(16, buffer)),
-		paceStop: paceStop,
-		paceDone: paceDone,
+		cfg:     cfg,
+		clients: clients,
+		vipsBy:  vipsBy,
+		jobs:    make(chan warmupProbeTarget, max(16, buffer)),
 	}
 	workers := 6
 	for i := 0; i < workers; i++ {
@@ -691,10 +751,8 @@ func NewCoreShieldWarmSession(ctx context.Context, cfg *LiveryStorageConfig, buf
 		go func() {
 			defer s.wg.Done()
 			for tgt := range s.jobs {
-				select {
-				case <-ctx.Done():
+				if waitGlobalWarmupPace(ctx) != nil {
 					return
-				case <-paceCh:
 				}
 				entry := s.clients[tgt.base+"|"+tgt.vip]
 				_, _ = warmSingleVIPURL(ctx, entry, tgt.url)
@@ -746,11 +804,803 @@ func (s *CoreShieldWarmSession) CloseAndWait() {
 		close(s.jobs)
 	}
 	s.wg.Wait()
-	close(s.paceStop)
-	<-s.paceDone
 	for _, c := range s.clients {
 		c.transport.CloseIdleConnections()
 	}
+}
+
+// WarmupRetryTarget identifies one specific recoverable (key, vip) edge probe for targeted background recovery.
+type WarmupRetryTarget struct {
+	Key string
+	VIP string
+}
+
+// WarmupGateSummary captures nationwide CDN publish gate execution stats and any remaining failed keys/VIPs.
+type WarmupGateSummary struct {
+	VIPCount           int
+	KeyCount           int
+	Total              int
+	HITCount           int
+	Warmed             int
+	Failed             int
+	FailedKeys         []string
+	FailedVIPs         []string
+	RecoverableTargets []WarmupRetryTarget
+}
+
+type nationwideProbeTask struct {
+	key    string
+	base   string
+	vip    string
+	signed bool
+}
+
+// NationwidePublishWarmSession executes two-stage streaming EdgeOne warming overlapped with R2 PUTs:
+// Stage 1 warms one seed VIP per key to populate EdgeOne's shared L2 shield cleanly, then Stage 2
+// fans out to every discovered regional mainland VIP before CloseAndWait unlocks marketplace visibility.
+type NationwidePublishWarmSession struct {
+	cfg           *LiveryStorageConfig
+	sessionCtx    context.Context
+	cancelSession context.CancelFunc
+
+	discoverDone chan struct{}
+	discoverErr  error
+	vipsByBase   map[string][]string
+	uniqueVIPs   int
+	clients      map[string]*vipHTTPClientEntry
+
+	submitMu     sync.Mutex
+	submitClosed bool
+	seenKeys     map[string]struct{}
+	orderedKeys  []string
+	pendingKeys  []string
+	notifyCh     chan struct{}
+
+	fanoutMu     sync.Mutex
+	fanoutHigh   []nationwideProbeTask
+	fanoutLow    []nationwideProbeTask
+	fanoutClosed bool
+	fanoutCond   *sync.Cond
+
+	deadMu        sync.Mutex
+	vipFailStreak map[string]int
+	deadVIPs      map[string]bool
+	seedStartIdx  map[string]int
+	seedConfirmed map[string]bool
+	bootstrapMu   sync.Mutex
+
+	resultsMu   sync.Mutex
+	totalProbes int
+	hitCount    int
+	warmedCount int
+	failedMap   map[string]nationwideProbeTask
+
+	coordDone chan struct{}
+	fanoutWg  sync.WaitGroup
+	closeOnce sync.Once
+	ctxErr    error
+	activeDec atomic.Bool
+}
+
+// NewNationwidePublishWarmSession initializes nationwide VIP discovery in parallel with R2 uploads
+// and starts paced Stage 1/Stage 2 EdgeOne cache-warming workers. Returns nil when CDN auto-warm is off.
+func NewNationwidePublishWarmSession(ctx context.Context, cfg *LiveryStorageConfig) *NationwidePublishWarmSession {
+	if cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+		return nil
+	}
+	previewBase := cfg.EffectivePreviewBase()
+	blobBase := cfg.EffectiveBlobBase()
+	if previewBase == "" && blobBase == "" {
+		return nil
+	}
+
+	activePublishWarmups.Add(1)
+	sCtx, cancel := context.WithCancel(ctx)
+	s := &NationwidePublishWarmSession{
+		cfg:           cfg,
+		sessionCtx:    sCtx,
+		cancelSession: cancel,
+		discoverDone:  make(chan struct{}),
+		vipsByBase:    make(map[string][]string),
+		clients:       make(map[string]*vipHTTPClientEntry),
+		seenKeys:      make(map[string]struct{}),
+		notifyCh:      make(chan struct{}, 1),
+		vipFailStreak: make(map[string]int),
+		deadVIPs:      make(map[string]bool),
+		seedStartIdx:  make(map[string]int),
+		seedConfirmed: make(map[string]bool),
+		failedMap:     make(map[string]nationwideProbeTask),
+		coordDone:     make(chan struct{}),
+	}
+	s.fanoutCond = sync.NewCond(&s.fanoutMu)
+
+	go s.discoverAllVIPs()
+	for i := 0; i < warmupPublishWorkers; i++ {
+		s.fanoutWg.Add(1)
+		go s.runFanoutWorker()
+	}
+	go s.runCoordinator()
+	return s
+}
+
+func (s *NationwidePublishWarmSession) discoverAllVIPs() {
+	defer close(s.discoverDone)
+	previewBase := s.cfg.EffectivePreviewBase()
+	blobBase := s.cfg.EffectiveBlobBase()
+	uniqueSet := make(map[string]struct{})
+
+	loadBase := func(base string) error {
+		if base == "" {
+			return nil
+		}
+		if _, exists := s.vipsByBase[base]; exists {
+			return nil
+		}
+		u, err := url.Parse(base)
+		if err != nil {
+			return fmt.Errorf("解析 CDN 域名 %s 失败: %w", base, err)
+		}
+		vips, err := DiscoverCDNVIPs(s.sessionCtx, u.Host)
+		if err != nil {
+			return err
+		}
+		if len(vips) == 0 {
+			return fmt.Errorf("未发现 %s 的任何边缘节点 VIP", u.Host)
+		}
+		cleanVIPs := make([]string, 0, len(vips))
+		for _, v := range vips {
+			if entry, cErr := newPinnedVIPClient(base, v); cErr == nil {
+				s.clients[base+"|"+v] = entry
+				cleanVIPs = append(cleanVIPs, v)
+				uniqueSet[v] = struct{}{}
+			}
+		}
+		if len(cleanVIPs) == 0 {
+			return fmt.Errorf("构建 %s 节点客户端失败", u.Host)
+		}
+		// In live mode (no test override), put VPS's own local EdgeOne edge VIP(s) first as reliable Stage 1 Seed candidates,
+		// keeping non-mainland/43.174.* ranges at the tail so seed warming hits the fastest nearby PoP first.
+		warmupPaceCfgMu.Lock()
+		hasOverride := ecsResolveURLOverride != nil
+		warmupPaceCfgMu.Unlock()
+		if !hasOverride && len(cleanVIPs) > 1 {
+			localSet := make(map[string]struct{})
+			lCtx, lCancel := context.WithTimeout(s.sessionCtx, 800*time.Millisecond)
+			if addrs, lErr := net.DefaultResolver.LookupIPAddr(lCtx, u.Host); lErr == nil {
+				for _, a := range addrs {
+					if v4 := a.IP.To4(); v4 != nil {
+						localSet[v4.String()] = struct{}{}
+					}
+				}
+			}
+			lCancel()
+			preferred := make([]string, 0, len(cleanVIPs))
+			normal := make([]string, 0, len(cleanVIPs))
+			deprioritized := make([]string, 0)
+			for _, v := range cleanVIPs {
+				if _, isLocal := localSet[v]; isLocal {
+					preferred = append(preferred, v)
+				} else if strings.HasPrefix(v, "43.174.") {
+					deprioritized = append(deprioritized, v)
+				} else {
+					normal = append(normal, v)
+				}
+			}
+			cleanVIPs = append(append(preferred, normal...), deprioritized...)
+		}
+		s.vipsByBase[base] = cleanVIPs
+		return nil
+	}
+
+	if err := loadBase(previewBase); err != nil {
+		s.discoverErr = err
+		return
+	}
+	if err := loadBase(blobBase); err != nil {
+		s.discoverErr = err
+		return
+	}
+	if len(s.clients) == 0 {
+		s.discoverErr = errors.New("未初始化任何 CDN 边缘节点客户端")
+		return
+	}
+	s.uniqueVIPs = len(uniqueSet)
+}
+
+func (s *NationwidePublishWarmSession) buildURL(base, cleanKey string, signed bool) string {
+	raw := base + "/" + encodeObjectPath(cleanKey)
+	if signed {
+		raw = SignCDNDownloadURL(raw, s.cfg.CDNAuth, time.Now())
+	}
+	return raw
+}
+
+func (s *NationwidePublishWarmSession) resolveKeyTarget(cleanKey string) (base string, signed bool, vips []string) {
+	if isLiveryBlobKey(cleanKey) {
+		base = s.cfg.EffectiveBlobBase()
+		signed = s.cfg.CDNAuth.Type != CDNAuthNone && s.cfg.CDNAuth.SecretKey != ""
+	} else {
+		base = s.cfg.EffectivePreviewBase()
+	}
+	if base == "" {
+		return "", false, nil
+	}
+	return base, signed, s.vipsByBase[base]
+}
+
+// Submit safely enqueues a newly published R2 object key without blocking or dropping,
+// even before VIP discovery completes.
+func (s *NationwidePublishWarmSession) Submit(key string) {
+	if s == nil {
+		return
+	}
+	clean := strings.TrimLeft(strings.TrimSpace(key), "/")
+	if clean == "" {
+		return
+	}
+	s.submitMu.Lock()
+	if s.submitClosed {
+		s.submitMu.Unlock()
+		return
+	}
+	if _, dup := s.seenKeys[clean]; dup {
+		s.submitMu.Unlock()
+		return
+	}
+	s.seenKeys[clean] = struct{}{}
+	s.orderedKeys = append(s.orderedKeys, clean)
+	s.pendingKeys = append(s.pendingKeys, clean)
+	s.submitMu.Unlock()
+
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *NationwidePublishWarmSession) popPendingKey() (key string, done bool) {
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+	if len(s.pendingKeys) > 0 {
+		key = s.pendingKeys[0]
+		s.pendingKeys = s.pendingKeys[1:]
+		return key, false
+	}
+	return "", s.submitClosed
+}
+
+const deadVIPStrikeThreshold = 3
+
+var errDeadVIPCircuitBroken = errors.New("节点连续不可达，会话级熔断跳过")
+
+func (s *NationwidePublishWarmSession) vipPoolKey(base, vip string) string {
+	return base + "|" + vip
+}
+
+func (s *NationwidePublishWarmSession) isVIPDead(base, vip string) bool {
+	s.deadMu.Lock()
+	dead := s.deadVIPs[s.vipPoolKey(base, vip)]
+	s.deadMu.Unlock()
+	return dead
+}
+
+func (s *NationwidePublishWarmSession) noteVIPOutcome(base, vip string, totalVIPs int, err error) {
+	k := s.vipPoolKey(base, vip)
+	s.deadMu.Lock()
+	defer s.deadMu.Unlock()
+	if err == nil {
+		delete(s.vipFailStreak, k)
+		return
+	}
+	if errors.Is(err, errDeadVIPCircuitBroken) || totalVIPs < 6 {
+		return
+	}
+	// Rate-limiting (429) indicates load, not an unreachable network dead node.
+	if strings.Contains(err.Error(), "429") {
+		return
+	}
+	s.vipFailStreak[k]++
+	if s.vipFailStreak[k] >= deadVIPStrikeThreshold {
+		s.deadVIPs[k] = true
+	}
+}
+
+func (s *NationwidePublishWarmSession) preferredSeedOrder(base string, allVIPs []string) []string {
+	s.deadMu.Lock()
+	start := s.seedStartIdx[base]
+	deadSnapshot := make(map[string]bool, len(allVIPs))
+	for _, v := range allVIPs {
+		if s.deadVIPs[s.vipPoolKey(base, v)] {
+			deadSnapshot[v] = true
+		}
+	}
+	s.deadMu.Unlock()
+
+	if start < 0 || start >= len(allVIPs) {
+		start = 0
+	}
+	alive := make([]string, 0, len(allVIPs))
+	dead := make([]string, 0)
+	for offset := 0; offset < len(allVIPs); offset++ {
+		v := allVIPs[(start+offset)%len(allVIPs)]
+		if deadSnapshot[v] {
+			dead = append(dead, v)
+		} else {
+			alive = append(alive, v)
+		}
+	}
+	return append(alive, dead...)
+}
+
+func (s *NationwidePublishWarmSession) isSeedConfirmed(base string) bool {
+	s.deadMu.Lock()
+	ok := s.seedConfirmed[base]
+	s.deadMu.Unlock()
+	return ok
+}
+
+func (s *NationwidePublishWarmSession) confirmHealthySeed(base, vip string, allVIPs []string) {
+	s.deadMu.Lock()
+	defer s.deadMu.Unlock()
+	s.seedConfirmed[base] = true
+	for i, v := range allVIPs {
+		if v == vip {
+			s.seedStartIdx[base] = i
+			return
+		}
+	}
+}
+
+func (s *NationwidePublishWarmSession) compareAndAdvanceSeed(base, failedVIP string, allVIPs []string) {
+	if len(allVIPs) <= 1 {
+		return
+	}
+	s.deadMu.Lock()
+	defer s.deadMu.Unlock()
+	cur := s.seedStartIdx[base]
+	if cur >= 0 && cur < len(allVIPs) && allVIPs[cur] == failedVIP {
+		s.seedStartIdx[base] = (cur + 1) % len(allVIPs)
+	}
+}
+
+func (s *NationwidePublishWarmSession) enqueueFanout(tasks []nationwideProbeTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	s.fanoutMu.Lock()
+	if !s.fanoutClosed {
+		for _, t := range tasks {
+			if isLiveryBlobKey(t.key) {
+				s.fanoutLow = append(s.fanoutLow, t)
+			} else {
+				s.fanoutHigh = append(s.fanoutHigh, t)
+			}
+		}
+		s.fanoutCond.Broadcast()
+	}
+	s.fanoutMu.Unlock()
+}
+
+func (s *NationwidePublishWarmSession) closeFanout() {
+	s.fanoutMu.Lock()
+	s.fanoutClosed = true
+	s.fanoutCond.Broadcast()
+	s.fanoutMu.Unlock()
+}
+
+func (s *NationwidePublishWarmSession) runCoordinator() {
+	defer close(s.coordDone)
+	defer s.closeFanout()
+
+	select {
+	case <-s.discoverDone:
+	case <-s.sessionCtx.Done():
+		return
+	}
+	if s.discoverErr != nil || len(s.clients) == 0 {
+		return
+	}
+
+	var seedWg sync.WaitGroup
+	seedSem := make(chan struct{}, warmupPublishSeedSem)
+
+	for {
+		key, done := s.popPendingKey()
+		if key != "" {
+			base, signed, vips := s.resolveKeyTarget(key)
+			if len(vips) > 0 {
+				seedWg.Add(1)
+				go func(k, b string, sg bool, allVIPs []string) {
+					defer seedWg.Done()
+					select {
+					case seedSem <- struct{}{}:
+						defer func() { <-seedSem }()
+					case <-s.sessionCtx.Done():
+						return
+					}
+					// Serialize only until Stage 1 discovers its first healthy Seed VIP for this base so
+					// concurrent keys don't stampede a dead VIP #0 or scatter across random edge PoPs unseeded.
+					var bootstrapLocked bool
+					if !s.isSeedConfirmed(b) {
+						s.bootstrapMu.Lock()
+						if !s.isSeedConfirmed(b) {
+							bootstrapLocked = true
+						} else {
+							s.bootstrapMu.Unlock()
+						}
+					}
+
+					seedCandidates := s.preferredSeedOrder(b, allVIPs)
+					triedInSeed := make(map[string]struct{}, len(allVIPs))
+					seedSucceeded := false
+					for cIdx, candidateVIP := range seedCandidates {
+						if s.sessionCtx.Err() != nil {
+							break
+						}
+						seedTask := nationwideProbeTask{key: k, base: b, vip: candidateVIP, signed: sg}
+						triedInSeed[candidateVIP] = struct{}{}
+						if s.isVIPDead(b, candidateVIP) {
+							s.recordProbe(seedTask, false, errDeadVIPCircuitBroken)
+							continue
+						}
+						if err := waitGlobalWarmupPace(s.sessionCtx); err != nil {
+							s.recordProbe(seedTask, false, err)
+							break
+						}
+						entry := s.clients[b+"|"+candidateVIP]
+						// When fallback candidates exist, keep Stage 1 Seed failover brisk (1 probe per failing candidate
+						// before moving to the next healthy VIP so dead VIP #0 never blocks Stage 2 behind 3x timeouts).
+						maxAttempts := 3
+						if len(allVIPs) >= 6 && cIdx < len(seedCandidates)-1 {
+							maxAttempts = 1
+						}
+						alreadyHIT, sErr := warmSingleVIPURLWithAttempts(s.sessionCtx, entry, s.buildURL(b, k, sg), maxAttempts)
+						s.recordProbe(seedTask, alreadyHIT, sErr)
+						s.noteVIPOutcome(b, candidateVIP, len(allVIPs), sErr)
+						if sErr == nil {
+							seedSucceeded = true
+							s.confirmHealthySeed(b, candidateVIP, allVIPs)
+							break
+						}
+						s.compareAndAdvanceSeed(b, candidateVIP, allVIPs)
+					}
+					if bootstrapLocked {
+						s.bootstrapMu.Unlock()
+					}
+					if !seedSucceeded || s.sessionCtx.Err() != nil || len(allVIPs) <= len(triedInSeed) {
+						return
+					}
+					fanoutTasks := make([]nationwideProbeTask, 0, len(allVIPs)-len(triedInSeed))
+					for _, vip := range allVIPs {
+						if _, doneInSeed := triedInSeed[vip]; doneInSeed {
+							continue
+						}
+						fanoutTasks = append(fanoutTasks, nationwideProbeTask{
+							key:    k,
+							base:   b,
+							vip:    vip,
+							signed: sg,
+						})
+					}
+					s.enqueueFanout(fanoutTasks)
+				}(key, base, signed, vips)
+			}
+			continue
+		}
+		if done {
+			break
+		}
+		select {
+		case <-s.notifyCh:
+		case <-s.sessionCtx.Done():
+			seedWg.Wait()
+			return
+		}
+	}
+
+	seedWg.Wait()
+}
+
+func (s *NationwidePublishWarmSession) runFanoutWorker() {
+	defer s.fanoutWg.Done()
+	for {
+		s.fanoutMu.Lock()
+		for len(s.fanoutHigh) == 0 && len(s.fanoutLow) == 0 && !s.fanoutClosed {
+			s.fanoutCond.Wait()
+		}
+		if len(s.fanoutHigh) == 0 && len(s.fanoutLow) == 0 && s.fanoutClosed {
+			s.fanoutMu.Unlock()
+			return
+		}
+		var task nationwideProbeTask
+		if len(s.fanoutHigh) > 0 {
+			task = s.fanoutHigh[0]
+			s.fanoutHigh = s.fanoutHigh[1:]
+		} else {
+			task = s.fanoutLow[0]
+			s.fanoutLow = s.fanoutLow[1:]
+		}
+		s.fanoutMu.Unlock()
+
+		if s.sessionCtx.Err() != nil {
+			continue
+		}
+		if s.isVIPDead(task.base, task.vip) {
+			s.recordProbe(task, false, errDeadVIPCircuitBroken)
+			continue
+		}
+		if err := waitGlobalWarmupPace(s.sessionCtx); err != nil {
+			s.recordProbe(task, false, err)
+			continue
+		}
+		if s.isVIPDead(task.base, task.vip) {
+			s.recordProbe(task, false, errDeadVIPCircuitBroken)
+			continue
+		}
+		entry := s.clients[task.base+"|"+task.vip]
+		vipCount := len(s.vipsByBase[task.base])
+		maxAttempts := 3
+		if vipCount >= 6 {
+			// In large nationwide pools, use 2 fast attempts in Stage 2 (retrying transient 429/glitch once),
+			// leaving stubborn failures to RetryPass while keeping dead VIP probes fast.
+			maxAttempts = 2
+		}
+		alreadyHIT, pErr := warmSingleVIPURLWithAttempts(s.sessionCtx, entry, s.buildURL(task.base, task.key, task.signed), maxAttempts)
+		s.recordProbe(task, alreadyHIT, pErr)
+		s.noteVIPOutcome(task.base, task.vip, vipCount, pErr)
+	}
+}
+
+func (s *NationwidePublishWarmSession) recordProbe(task nationwideProbeTask, alreadyHIT bool, err error) {
+	id := task.base + "|" + task.key + "|" + task.vip
+	s.resultsMu.Lock()
+	defer s.resultsMu.Unlock()
+	s.totalProbes++
+	if err == nil {
+		delete(s.failedMap, id)
+		if alreadyHIT {
+			s.hitCount++
+		} else {
+			s.warmedCount++
+		}
+		return
+	}
+	s.failedMap[id] = task
+}
+
+func (s *NationwidePublishWarmSession) recordRetrySuccess(task nationwideProbeTask, alreadyHIT bool) {
+	id := task.base + "|" + task.key + "|" + task.vip
+	s.resultsMu.Lock()
+	defer s.resultsMu.Unlock()
+	if _, existed := s.failedMap[id]; existed {
+		delete(s.failedMap, id)
+		if alreadyHIT {
+			s.hitCount++
+		} else {
+			s.warmedCount++
+		}
+	}
+}
+
+func (s *NationwidePublishWarmSession) runFailedRetryPass() {
+	if s.sessionCtx.Err() != nil || s.discoverErr != nil {
+		return
+	}
+	s.resultsMu.Lock()
+	retries := make([]nationwideProbeTask, 0, len(s.failedMap))
+	for _, t := range s.failedMap {
+		if s.isVIPDead(t.base, t.vip) {
+			continue
+		}
+		retries = append(retries, t)
+	}
+	s.resultsMu.Unlock()
+	if len(retries) == 0 {
+		return
+	}
+
+	// Prioritize previews ahead of blobs during retry recovery too, and check deadVIP circuit breaker before probing.
+	slices.SortFunc(retries, func(a, b nationwideProbeTask) int {
+		aBlob := isLiveryBlobKey(a.key)
+		bBlob := isLiveryBlobKey(b.key)
+		if aBlob != bBlob {
+			if !aBlob {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.key, b.key); c != 0 {
+			return c
+		}
+		return strings.Compare(a.vip, b.vip)
+	})
+
+	backoff := min(getWarmupRetryDelay(), 2*time.Second)
+	timer := time.NewTimer(backoff)
+	select {
+	case <-s.sessionCtx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+
+	jobs := make(chan nationwideProbeTask, len(retries))
+	for _, t := range retries {
+		jobs <- t
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	workers := min(6, len(retries))
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				if s.isVIPDead(t.base, t.vip) {
+					continue
+				}
+				if waitGlobalWarmupPace(s.sessionCtx) != nil {
+					return
+				}
+				if s.isVIPDead(t.base, t.vip) {
+					continue
+				}
+				entry := s.clients[t.base+"|"+t.vip]
+				vipCount := len(s.vipsByBase[t.base])
+				alreadyHIT, pErr := warmSingleVIPURLWithAttempts(s.sessionCtx, entry, s.buildURL(t.base, t.key, t.signed), 2)
+				s.noteVIPOutcome(t.base, t.vip, vipCount, pErr)
+				if pErr == nil {
+					s.recordRetrySuccess(t, alreadyHIT)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (s *NationwidePublishWarmSession) buildSummaryLocked(orderedKeys []string) (WarmupGateSummary, map[string]int, map[string]string) {
+	perKeyFailed := make(map[string]int)
+	failedVIPSet := make(map[string]struct{})
+	keyBase := make(map[string]string)
+	for _, k := range orderedKeys {
+		b, _, vips := s.resolveKeyTarget(k)
+		if b != "" && len(vips) > 0 {
+			keyBase[k] = b
+		}
+	}
+	for _, t := range s.failedMap {
+		perKeyFailed[t.key]++
+		failedVIPSet[t.vip] = struct{}{}
+	}
+	failedKeys := make([]string, 0, len(perKeyFailed))
+	for _, k := range orderedKeys {
+		if perKeyFailed[k] > 0 {
+			failedKeys = append(failedKeys, k)
+		}
+	}
+	recoverable := make([]WarmupRetryTarget, 0, len(s.failedMap))
+	for _, t := range s.failedMap {
+		if !s.isVIPDead(t.base, t.vip) {
+			recoverable = append(recoverable, WarmupRetryTarget{Key: t.key, VIP: t.vip})
+		}
+	}
+	failedVIPs := make([]string, 0, len(failedVIPSet))
+	for v := range failedVIPSet {
+		failedVIPs = append(failedVIPs, v)
+	}
+	slices.Sort(failedVIPs)
+	return WarmupGateSummary{
+		VIPCount:           s.uniqueVIPs,
+		KeyCount:           len(keyBase),
+		Total:              s.totalProbes,
+		HITCount:           s.hitCount,
+		Warmed:             s.warmedCount,
+		Failed:             len(s.failedMap),
+		FailedKeys:         failedKeys,
+		FailedVIPs:         failedVIPs,
+		RecoverableTargets: recoverable,
+	}, perKeyFailed, keyBase
+}
+
+// Cancel stops in-flight warmup work immediately (for example on upstream R2 failure rollback).
+func (s *NationwidePublishWarmSession) Cancel() {
+	if s == nil {
+		return
+	}
+	s.cancelSession()
+}
+
+// CloseAndWait completes Stage 1/Stage 2 warmup, executes a targeted retry pass for any failed VIPs,
+// verifies nationwide coverage thresholds (>=95% pass rate and <=1 failed VIP per key when VIPs>=10,
+// or 0 failed VIPs when VIPs<10), and closes all pinned HTTP transports.
+func (s *NationwidePublishWarmSession) CloseAndWait() (WarmupGateSummary, error) {
+	var summary WarmupGateSummary
+	if s == nil {
+		return summary, nil
+	}
+
+	s.closeOnce.Do(func() {
+		s.submitMu.Lock()
+		s.submitClosed = true
+		s.submitMu.Unlock()
+		select {
+		case s.notifyCh <- struct{}{}:
+		default:
+		}
+		<-s.coordDone
+		s.fanoutWg.Wait()
+		s.runFailedRetryPass()
+		s.ctxErr = s.sessionCtx.Err()
+		s.cancelSession()
+		<-s.discoverDone
+		for _, c := range s.clients {
+			c.transport.CloseIdleConnections()
+		}
+		if s.activeDec.CompareAndSwap(false, true) {
+			activePublishWarmups.Add(-1)
+		}
+	})
+
+	if s.ctxErr != nil {
+		return summary, fmt.Errorf("全网 CDN 预热已中断: %w", s.ctxErr)
+	}
+	if s.discoverErr != nil {
+		return summary, fmt.Errorf("CDN 边缘节点探测失败: %w", s.discoverErr)
+	}
+	if len(s.clients) == 0 {
+		return summary, errors.New("未初始化任何 CDN 边缘节点")
+	}
+
+	s.submitMu.Lock()
+	ordered := append([]string(nil), s.orderedKeys...)
+	s.submitMu.Unlock()
+
+	s.resultsMu.Lock()
+	var perKeyFailed map[string]int
+	var keyBase map[string]string
+	summary, perKeyFailed, keyBase = s.buildSummaryLocked(ordered)
+	s.resultsMu.Unlock()
+
+	if summary.KeyCount == 0 {
+		return summary, nil
+	}
+	if summary.Total == 0 {
+		return summary, errors.New("全网 CDN 预热未能完成任何节点探测")
+	}
+
+	expectedProbes := 0
+	var gateBadKeys []string
+	for _, k := range ordered {
+		base, ok := keyBase[k]
+		if !ok {
+			continue
+		}
+		vipCnt := len(s.vipsByBase[base])
+		expectedProbes += vipCnt
+		maxFailPerKey := 0
+		if vipCnt >= 10 {
+			maxFailPerKey = 1
+		}
+		if perKeyFailed[k] > maxFailPerKey {
+			gateBadKeys = append(gateBadKeys, fmt.Sprintf("%s(%d/%d)", k, perKeyFailed[k], vipCnt))
+		}
+	}
+
+	if summary.Total < expectedProbes {
+		return summary, fmt.Errorf("全网 CDN 预热未完成：仅完成 %d/%d 次节点探测", summary.Total, expectedProbes)
+	}
+
+	exceededRatio := summary.Failed*20 > summary.Total // > 5% failure rate
+	if len(gateBadKeys) > 0 || exceededRatio {
+		if len(gateBadKeys) > 0 {
+			return summary, fmt.Errorf("全网 CDN 节点预热未达标：总探测 %d 次失败 %d 次，未通过对象：%s",
+				summary.Total, summary.Failed, strings.Join(gateBadKeys, ", "))
+		}
+		return summary, fmt.Errorf("全网 CDN 节点预热失败率过高：总探测 %d 次失败 %d 次",
+			summary.Total, summary.Failed)
+	}
+	return summary, nil
 }
 
 // runWarmupKeys sweeps all regional EdgeOne VIPs asynchronously after publish or during keep-warm cycles.
@@ -864,48 +1714,6 @@ func runWarmupOrderedKeys(
 		return summary, nil
 	}
 
-	// Global request-start pacing ticker stays well under EdgeOne's per-IP 150req/10s rule.
-	paceInterval := warmupPacingInterval
-	if paceInterval <= 0 {
-		paceInterval = time.Millisecond
-	}
-	paceCh := make(chan struct{})
-	paceStop := make(chan struct{})
-	paceDone := make(chan struct{})
-	go func() {
-		defer close(paceDone)
-		ticker := time.NewTicker(paceInterval)
-		defer ticker.Stop()
-		// Emit first token immediately without waiting one interval.
-		select {
-		case paceCh <- struct{}{}:
-		case <-paceStop:
-			return
-		case <-ctx.Done():
-			return
-		}
-		for {
-			select {
-			case <-paceStop:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				select {
-				case paceCh <- struct{}{}:
-				case <-paceStop:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-	}()
-	defer func() {
-		close(paceStop)
-		<-paceDone
-	}()
-
 	jobs := make(chan warmupProbeTarget, len(targets))
 	for _, t := range targets {
 		jobs <- t
@@ -913,6 +1721,8 @@ func runWarmupOrderedKeys(
 	close(jobs)
 
 	var mu sync.Mutex
+	deadVIPs := make(map[string]bool)
+	vipFailStreak := make(map[string]int)
 	var wg sync.WaitGroup
 	workers := min(warmupMaxWorkers, len(targets))
 	for i := 0; i < workers; i++ {
@@ -920,20 +1730,52 @@ func runWarmupOrderedKeys(
 		go func() {
 			defer wg.Done()
 			for t := range jobs {
-				select {
-				case <-ctx.Done():
-					return
-				case <-paceCh:
+				vk := t.base + "|" + t.vip
+				mu.Lock()
+				alreadyDead := deadVIPs[vk]
+				mu.Unlock()
+				if alreadyDead {
+					mu.Lock()
+					summary.Failed++
+					mu.Unlock()
+					if onStep != nil {
+						onStep(t, false, errDeadVIPCircuitBroken)
+					}
+					continue
 				}
-				entry := clients[t.base+"|"+t.vip]
+				if waitGlobalWarmupPace(ctx) != nil {
+					return
+				}
+				mu.Lock()
+				alreadyDead = deadVIPs[vk]
+				mu.Unlock()
+				if alreadyDead {
+					mu.Lock()
+					summary.Failed++
+					mu.Unlock()
+					if onStep != nil {
+						onStep(t, false, errDeadVIPCircuitBroken)
+					}
+					continue
+				}
+				entry := clients[vk]
 				alreadyHIT, pErr := warmSingleVIPURL(ctx, entry, t.url)
 				mu.Lock()
 				if pErr != nil {
 					summary.Failed++
-				} else if alreadyHIT {
-					summary.HITCount++
+					if summary.VIPCount >= 6 && !strings.Contains(pErr.Error(), "429") {
+						vipFailStreak[vk]++
+						if vipFailStreak[vk] >= deadVIPStrikeThreshold {
+							deadVIPs[vk] = true
+						}
+					}
 				} else {
-					summary.Warmed++
+					delete(vipFailStreak, vk)
+					if alreadyHIT {
+						summary.HITCount++
+					} else {
+						summary.Warmed++
+					}
 				}
 				mu.Unlock()
 				if onStep != nil {
@@ -947,19 +1789,37 @@ func runWarmupOrderedKeys(
 }
 
 func warmSingleVIPURL(ctx context.Context, entry *vipHTTPClientEntry, rawURL string) (bool, error) {
+	return warmSingleVIPURLWithAttempts(ctx, entry, rawURL, 3)
+}
+
+func warmSingleVIPURLWithAttempts(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (bool, error) {
 	if entry == nil {
 		return false, errors.New("VIP 客户端未就绪")
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	var lastStatus int
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(warmupRetry429Delay)
+			baseDelay := getWarmupRetryDelay()
+			backoff := min(baseDelay, 1*time.Second)
+			if lastStatus == http.StatusTooManyRequests {
+				backoff = baseDelay * time.Duration(attempt)
+			}
+			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return false, ctx.Err()
 			case <-timer.C:
 			}
+			if err := waitGlobalWarmupPace(ctx); err != nil {
+				return false, err
+			}
 		}
+		lastStatus = 0
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return false, err
@@ -967,25 +1827,44 @@ func warmSingleVIPURL(ctx context.Context, entry *vipHTTPClientEntry, rawURL str
 		req.Header.Set("User-Agent", "Paddock-CDN-Warmer/1.0")
 		resp, err := entry.client.Do(req)
 		if err != nil {
-			return false, err
+			lastErr = err
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			continue
 		}
-		_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, warmupRequestBodyLimit))
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, warmupRequestBodyLimit))
 		_ = resp.Body.Close()
 
-		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			lastStatus = http.StatusTooManyRequests
+			lastErr = errors.New("HTTP 429 预热受限")
+			continue
+		}
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
+			lastStatus = resp.StatusCode
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return false, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		if readErr != nil {
-			return false, readErr
+			lastErr = readErr
+			continue
+		}
+		if resp.ContentLength > 0 && n != resp.ContentLength {
+			lastErr = fmt.Errorf("CDN 响应体不完整 (%d/%d B)", n, resp.ContentLength)
+			continue
 		}
 		eoStatus := strings.ToUpper(strings.TrimSpace(resp.Header.Get("EO-Cache-Status")))
 		xCache := strings.ToUpper(strings.TrimSpace(resp.Header.Get("X-Cache")))
 		return eoStatus == "HIT" || strings.HasPrefix(xCache, "HIT"), nil
 	}
-	return false, errors.New("HTTP 429 预热受限")
+	if lastErr != nil {
+		return false, lastErr
+	}
+	return false, errors.New("CDN 预热重试耗尽")
 }
 
 // QueryPublishedR2Keys lists all published R2 cover, slot preview, and optionally .aliv blob keys from Postgres.
@@ -1162,6 +2041,94 @@ func EnqueueLiveryPublishWarmup(pool *pgxpool.Pool, keys []string) {
 	EnqueueLiveryPublishWarmupWithCover(pool, "", keys)
 }
 
+// EnqueueLiveryPublishWarmupTargets asynchronously retries ONLY specific tolerated non-dead (key, vip) pairs
+// without re-sweeping already-HIT VIPs or hammering circuit-broken unreachable VIPs.
+func EnqueueLiveryPublishWarmupTargets(pool *pgxpool.Pool, targets []WarmupRetryTarget) {
+	if pool == nil || len(targets) == 0 {
+		return
+	}
+	cloned := append([]WarmupRetryTarget(nil), targets...)
+	cdnPublishBgWg.Add(1)
+	go func() {
+		defer cdnPublishBgWg.Done()
+		cdnPublishWarmMu.Lock()
+		if cdnPublishWarmPending >= 8 {
+			cdnPublishWarmMu.Unlock()
+			return
+		}
+		cdnPublishWarmPending++
+		cdnPublishWarmMu.Unlock()
+		defer func() {
+			cdnPublishWarmMu.Lock()
+			if cdnPublishWarmPending > 0 {
+				cdnPublishWarmPending--
+			}
+			cdnPublishWarmMu.Unlock()
+		}()
+
+		cdnPublishExecMu.Lock()
+		defer cdnPublishExecMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		cfg, err := LoadLiveryStorageConfig(ctx, pool)
+		if err != nil || cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+			return
+		}
+		clients := make(map[string]*vipHTTPClientEntry)
+		defer func() {
+			for _, c := range clients {
+				c.transport.CloseIdleConnections()
+			}
+		}()
+		warmed, alreadyHITCount, failed := 0, 0, 0
+		now := time.Now()
+		for _, tgt := range cloned {
+			clean := strings.TrimLeft(strings.TrimSpace(tgt.Key), "/")
+			vip := strings.TrimSpace(tgt.VIP)
+			if clean == "" || vip == "" {
+				continue
+			}
+			base := cfg.EffectivePreviewBase()
+			signed := false
+			if isLiveryBlobKey(clean) {
+				base = cfg.EffectiveBlobBase()
+				signed = cfg.CDNAuth.Type != CDNAuthNone && cfg.CDNAuth.SecretKey != ""
+			}
+			if base == "" {
+				continue
+			}
+			ck := base + "|" + vip
+			entry, ok := clients[ck]
+			if !ok {
+				entry, err = newPinnedVIPClient(base, vip)
+				if err != nil {
+					failed++
+					continue
+				}
+				clients[ck] = entry
+			}
+			if waitGlobalWarmupPace(ctx) != nil {
+				return
+			}
+			rawURL := base + "/" + encodeObjectPath(clean)
+			if signed {
+				rawURL = SignCDNDownloadURL(rawURL, cfg.CDNAuth, now)
+			}
+			hit, pErr := warmSingleVIPURL(ctx, entry, rawURL)
+			if pErr != nil {
+				failed++
+			} else if hit {
+				alreadyHITCount++
+			} else {
+				warmed++
+			}
+		}
+		common.SysInfo("cdn-warmup", "targeted post-publish recovery done: targets=%d warmed=%d hit=%d failed=%d",
+			len(cloned), warmed, alreadyHITCount, failed)
+	}()
+}
+
 // EnqueueLiveryPublishWarmupWithCover asynchronously fans out any remaining EdgeOne VIPs
 // and thumbnails in Cover -> .aliv -> Preview order without stalling downloads.
 func EnqueueLiveryPublishWarmupWithCover(pool *pgxpool.Pool, coverKey string, keys []string) {
@@ -1173,7 +2140,9 @@ func EnqueueLiveryPublishWarmupWithCover(pool *pgxpool.Pool, coverKey string, ke
 		return
 	}
 
+	cdnPublishBgWg.Add(1)
 	go func() {
+		defer cdnPublishBgWg.Done()
 		cdnPublishWarmMu.Lock()
 		if cdnPublishWarmPending >= 8 {
 			cdnPublishWarmMu.Unlock()
@@ -1212,10 +2181,10 @@ func EnqueueLiveryPublishWarmupWithCover(pool *pgxpool.Pool, coverKey string, ke
 }
 
 // RunKeepWarmCycle executes one non-blocking EdgeOne keep-warm sweep across regional VIPs.
-// Skipped when manual warmup is running or auto-warm is disabled.
+// Skipped when manual warmup or an active publish warmup gate is running, or auto-warm is disabled.
 func RunKeepWarmCycle(ctx context.Context, pool *pgxpool.Pool, includeBlobs bool, maxBlobs int) (warmupBatchSummary, bool, error) {
 	var zero warmupBatchSummary
-	if pool == nil || LiveryCDNWarmup.Status().Running {
+	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
 		return zero, false, nil
 	}
 	cfg, err := LoadLiveryStorageConfig(ctx, pool)

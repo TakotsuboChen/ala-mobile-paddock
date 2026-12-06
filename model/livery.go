@@ -34,11 +34,12 @@ type SubmissionMeta struct {
 	Title               string             `json:"title"`
 	Description         string             `json:"description,omitempty"`
 	DescriptionProvided bool               `json:"description_provided,omitempty"`
-	ReviewNote          string             `json:"review_note,omitempty"`
-	RequireUpdateNote   bool               `json:"require_update_note,omitempty"`
-	IsOriginal          bool               `json:"is_original,omitempty"`
-	DeletedSlotKeys     []string           `json:"deleted_slot_keys,omitempty"`
-	FlagOverrides       []SlotFlagOverride `json:"slot_flag_overrides,omitempty"`
+	ReviewNote           string             `json:"review_note,omitempty"`
+	RequireUpdateNote    bool               `json:"require_update_note,omitempty"`
+	IsOriginal           bool               `json:"is_original,omitempty"`
+	SkipProofRequirement bool               `json:"skip_proof_requirement,omitempty"`
+	DeletedSlotKeys      []string           `json:"deleted_slot_keys,omitempty"`
+	FlagOverrides        []SlotFlagOverride `json:"slot_flag_overrides,omitempty"`
 }
 
 // ProofImageItem represents one author-uploaded project screenshot stored on a livery submission.

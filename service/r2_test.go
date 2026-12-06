@@ -639,3 +639,180 @@ func TestPrioritizePublishWarmupKeys_AndCoreShieldWarmSession(t *testing.T) {
 			vip1Hits.Load(), vip2Hits.Load())
 	}
 }
+
+func TestNationwidePublishWarmSession_SeedThenFanoutAndGate(t *testing.T) {
+	// Subtest A: 3 VIPs with Stage 1 seed completion strictly preceding Stage 2 fanout + 429 retry recovery.
+	t.Run("SeedBeforeFanoutAnd429Retry", func(t *testing.T) {
+		var mu sync.Mutex
+		seedDone := map[string]bool{}
+		vipHits := map[string]int{}
+		var vip2BlobAttempts atomic.Int32
+		var orderViolations atomic.Int32
+
+		makeVIP := func(name string) *httptest.Server {
+			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				cleanPath := strings.TrimLeft(req.URL.Path, "/")
+				if name == "vip2" && strings.HasSuffix(cleanPath, ".aliv") && vip2BlobAttempts.Add(1) == 1 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				mu.Lock()
+				if name != "vip1" && !seedDone[cleanPath] {
+					orderViolations.Add(1)
+				}
+				vipHits[name+"|"+cleanPath]++
+				if name == "vip1" {
+					seedDone[cleanPath] = true
+				}
+				mu.Unlock()
+				w.Header().Set("EO-Cache-Status", "MISS")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("CDN_OK_" + cleanPath))
+			}))
+		}
+
+		v1 := makeVIP("vip1")
+		defer v1.Close()
+		v2 := makeVIP("vip2")
+		defer v2.Close()
+		v3 := makeVIP("vip3")
+		defer v3.Close()
+
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{
+				strings.TrimPrefix(v1.URL, "http://"),
+				strings.TrimPrefix(v2.URL, "http://"),
+				strings.TrimPrefix(v3.URL, "http://"),
+			}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://nationwide-test.takotsubo.invalid",
+			BlobPublicBase: "http://nationwide-test.takotsubo.invalid",
+			CDNAuth:        CDNAuthConfig{Type: CDNAuthNone},
+			CDNAutoWarm:    true,
+		}
+		sess := NewNationwidePublishWarmSession(context.Background(), cfg)
+		if sess == nil {
+			t.Fatal("expected non-nil NationwidePublishWarmSession")
+		}
+		sess.Submit("liveries/previews/a_1.jpg")
+		sess.Submit("liveries/blobs/a_1.aliv")
+
+		summary, err := sess.CloseAndWait()
+		if err != nil {
+			t.Fatalf("expected gate pass after 429 retry, got err=%v summary=%+v", err, summary)
+		}
+		if summary.VIPCount != 3 || summary.KeyCount != 2 || summary.Total != 6 || summary.Failed != 0 {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+		if orderViolations.Load() != 0 {
+			t.Fatalf("expected Stage 1 seed VIP1 to finish before Stage 2 VIP2/VIP3 fanout, violations=%d", orderViolations.Load())
+		}
+		if IsPublishWarmupActive() {
+			t.Fatalf("expected IsPublishWarmupActive() false after CloseAndWait")
+		}
+	})
+
+	// Subtest B: 2 of 3 VIPs fail with 503 -> CloseAndWait gate must reject publish.
+	t.Run("GateBlocksWhenVIPsFail", func(t *testing.T) {
+		okVIP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer okVIP.Close()
+
+		failVIP1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer failVIP1.Close()
+
+		failVIP2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer failVIP2.Close()
+
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{
+				strings.TrimPrefix(okVIP.URL, "http://"),
+				strings.TrimPrefix(failVIP1.URL, "http://"),
+				strings.TrimPrefix(failVIP2.URL, "http://"),
+			}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://nationwide-fail.takotsubo.invalid",
+			BlobPublicBase: "http://nationwide-fail.takotsubo.invalid",
+			CDNAuth:        CDNAuthConfig{Type: CDNAuthNone},
+			CDNAutoWarm:    true,
+		}
+		sess := NewNationwidePublishWarmSession(context.Background(), cfg)
+		if sess == nil {
+			t.Fatal("expected non-nil NationwidePublishWarmSession")
+		}
+		sess.Submit("liveries/previews/b_1.jpg")
+		sess.Submit("liveries/blobs/b_1.aliv")
+
+		summary, err := sess.CloseAndWait()
+		if err == nil {
+			t.Fatalf("expected CloseAndWait to fail gate when VIPs return 503, got summary=%+v", summary)
+		}
+		if summary.Failed != 4 {
+			t.Fatalf("expected 4 failed probes across 2 failing VIPs x 2 keys, got %d (summary=%+v)", summary.Failed, summary)
+		}
+	})
+
+	// Subtest C: Cancelling context mid-warmup MUST fail gate (never approve incomplete probes) and stay race-free.
+	t.Run("ContextCancelFailsGate", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var seedHits atomic.Int32
+		slowVIP1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			seedHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer slowVIP1.Close()
+
+		cancelVIP2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			cancel()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer cancelVIP2.Close()
+
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{
+				strings.TrimPrefix(slowVIP1.URL, "http://"),
+				strings.TrimPrefix(cancelVIP2.URL, "http://"),
+			}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://nationwide-cancel.takotsubo.invalid",
+			BlobPublicBase: "http://nationwide-cancel.takotsubo.invalid",
+			CDNAuth:        CDNAuthConfig{Type: CDNAuthNone},
+			CDNAutoWarm:    true,
+		}
+		sess := NewNationwidePublishWarmSession(ctx, cfg)
+		if sess == nil {
+			t.Fatal("expected non-nil NationwidePublishWarmSession")
+		}
+		sess.Submit("liveries/previews/c_1.jpg")
+		sess.Submit("liveries/blobs/c_1.aliv")
+
+		if _, err := sess.CloseAndWait(); err == nil {
+			t.Fatalf("expected CloseAndWait to fail gate when context was cancelled mid-warmup (seedHits=%d)", seedHits.Load())
+		}
+		if IsPublishWarmupActive() {
+			t.Fatalf("expected IsPublishWarmupActive() false after cancelled CloseAndWait")
+		}
+	})
+}

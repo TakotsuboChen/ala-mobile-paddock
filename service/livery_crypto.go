@@ -16,6 +16,7 @@ import (
 	"image/jpeg"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 
 	_ "golang.org/x/image/webp"
@@ -90,10 +91,25 @@ func AllowedLiveryDimensions(slotType string, width, height int) bool {
 	}
 }
 
+// Bound heavy concurrent PNG/proof pixel decoding & re-compression so burst uploads cannot OOM small VPS nodes.
+var liveryImageSem = make(chan struct{}, clampImageProcWorkers(runtime.GOMAXPROCS(0)))
+
+func clampImageProcWorkers(procs int) int {
+	if procs <= 2 {
+		return 2
+	}
+	if procs > 4 {
+		return 4
+	}
+	return procs
+}
+
 // ProcessAndEncryptLiveryPNG strictly validates PNG magic & 1:1 aspect ratio,
 // normalizes dimensions to 1024x1024 / 2048x2048 within 2MB, creates a clean 256x256 JPEG preview,
 // and seals the canonical PNG into an ALIV1 AES-256-GCM container.
 func ProcessAndEncryptLiveryPNG(slotType string, raw []byte) (*LiveryProcessedImage, error) {
+	liveryImageSem <- struct{}{}
+	defer func() { <-liveryImageSem }()
 	if strings.TrimSpace(slotType) != "" {
 		switch slotType {
 		case "livery", "suit", "helmet_1", "helmet_2":
@@ -146,6 +162,8 @@ func RenderPreview256(src image.Image) ([]byte, error) {
 // ProcessProofImage decodes an author project screenshot (PNG/JPEG/WebP), caps max edge at 1600px,
 // and generates a center-cropped 256x256 square thumbnail JPEG.
 func ProcessProofImage(raw []byte) (fullJPEG []byte, thumbJPEG []byte, width int, height int, err error) {
+	liveryImageSem <- struct{}{}
+	defer func() { <-liveryImageSem }()
 	if len(raw) < 24 {
 		return nil, nil, 0, 0, errors.New("截图文件过小或损坏")
 	}
