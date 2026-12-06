@@ -95,6 +95,7 @@ func main() {
 
 	bgCtx, cancelBg := context.WithCancel(context.Background())
 	defer cancelBg()
+	controller.ReleaseExpiredLiveryClaims(bgCtx, pool)
 	go service.StartLiveryPreviewKeepWarmLoop(bgCtx, pool)
 	go service.StartGarageHotMirrorPruneLoop(bgCtx, pool, garage)
 	go func() {

@@ -73,6 +73,28 @@ func doMultipartLiveryFile(t *testing.T, r http.Handler, path, bearer string, fi
 	return rec
 }
 
+func approveAndWaitPackID(t *testing.T, pool *pgxpool.Pool, r http.Handler, subID, modTok string) string {
+	t.Helper()
+	rec := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+subID+"/decide", modTok, map[string]any{
+		"decision": "approve",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("approve failed: %d %s", rec.Code, rec.Body.String())
+	}
+	controller.WaitAsyncLiveryPublishesForTest()
+	var packID string
+	var status string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COALESCE(target_pack_id::text, ''), status FROM livery_submissions WHERE id = $1
+	`, subID).Scan(&packID, &status); err != nil {
+		t.Fatalf("query submission %s after approve: %v", subID, err)
+	}
+	if status != "approved" || packID == "" {
+		t.Fatalf("submission %s expected approved with pack_id after async publish, got status=%q packID=%q", subID, status, packID)
+	}
+	return packID
+}
+
 func insertDriverUserWithSession(t *testing.T, ctx context.Context, pool *pgxpool.Pool, username string) (uuid.UUID, string) {
 	t.Helper()
 	uid, _ := uuid.NewV7()
@@ -348,16 +370,8 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		t.Fatalf("trial blob decrypt mismatch: err=%v %dx%d", dErr, dw, dh)
 	}
 
-	approveRec := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+draftBody.SubmissionID+"/decide", user2Tok, map[string]any{
-		"decision": "approve",
-	})
-	if approveRec.Code != 200 {
-		t.Fatalf("approve failed: %d %s", approveRec.Code, approveRec.Body.String())
-	}
-	var appOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(approveRec.Body.Bytes(), &appOut)
+	appPackID := approveAndWaitPackID(t, pool, r, draftBody.SubmissionID, user2Tok)
+	appOut := struct{ PackID string }{PackID: appPackID}
 
 	// After approval & staging cleanup, creator's /my/submissions still serves live /api/public/liveries/previews/... URL.
 	mySubsRec := doJSON(t, r, "GET", "/v1/liveries/my/submissions", user1Tok, nil)
@@ -444,12 +458,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	}
 	_ = doJSON(t, r, "POST", "/v1/liveries/submissions/"+mergeBody.SubmissionID+"/submit", user2Tok, map[string]any{})
 	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+mergeBody.SubmissionID+"/claim", user2Tok, nil)
-	mergeApprove := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+mergeBody.SubmissionID+"/decide", user2Tok, map[string]any{
-		"decision": "approve",
-	})
-	if mergeApprove.Code != 200 {
-		t.Fatalf("merge approve failed: %d %s", mergeApprove.Code, mergeApprove.Body.String())
-	}
+	_ = approveAndWaitPackID(t, pool, r, mergeBody.SubmissionID, user2Tok)
 
 	// 5. Market fuzzy search ("法利" / "拉斯特涂") and inclusive type filter ("helmet").
 	mktRec := doJSON(t, r, "GET", "/v1/liveries/market?q=法利&type=helmet&sort=relevance", user1Tok, nil)
@@ -565,6 +574,9 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	if modFbs.Code != 200 || !stringsContains(modFbs.Body.String(), fbBody.ID) {
 		t.Fatalf("mod feedbacks missing new feedback: %d %s", modFbs.Code, modFbs.Body.String())
 	}
+	if clmFb := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbBody.ID+"/claim", user2Tok, nil); clmFb.Code != 200 {
+		t.Fatalf("claim feedback failed: %d %s", clmFb.Code, clmFb.Body.String())
+	}
 	fbResolve := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbBody.ID+"/handle", user2Tok, map[string]any{
 		"status":      "resolved",
 		"handle_note": "已核实，欢迎直接补充投稿",
@@ -615,11 +627,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		t.Fatalf("mod queue missing incremental diff metadata: %d %s", modQ.Code, modQ.Body.String())
 	}
 	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+incBody.SubmissionID+"/claim", user2Tok, nil)
-	if decInc := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+incBody.SubmissionID+"/decide", user2Tok, map[string]any{
-		"decision": "approve",
-	}); decInc.Code != 200 {
-		t.Fatalf("incremental approve failed: %d %s", decInc.Code, decInc.Body.String())
-	}
+	_ = approveAndWaitPackID(t, pool, r, incBody.SubmissionID, user2Tok)
 	pubAfterInc := doJSON(t, r, "GET", "/v1/liveries/packs/"+appOut.PackID, user1Tok, nil)
 	if pubAfterInc.Code != 200 || !stringsContains(pubAfterInc.Body.String(), "更新后的维加斯介绍") || stringsContains(pubAfterInc.Body.String(), `"slot_type":"helmet_1"`) {
 		t.Fatalf("pack detail after incremental update unexpected: %d %s", pubAfterInc.Code, pubAfterInc.Body.String())
@@ -683,14 +691,8 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		t.Fatalf("mod queue missing is_original or proofs: %s", modQWithProof.Body.String())
 	}
 	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+origBody.SubmissionID+"/claim", user2Tok, nil)
-	origApp := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+origBody.SubmissionID+"/decide", user2Tok, map[string]any{"decision": "approve"})
-	if origApp.Code != 200 {
-		t.Fatalf("approve original fictional failed: %d %s", origApp.Code, origApp.Body.String())
-	}
-	var origAppOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(origApp.Body.Bytes(), &origAppOut)
+	origPackID := approveAndWaitPackID(t, pool, r, origBody.SubmissionID, user2Tok)
+	origAppOut := struct{ PackID string }{PackID: origPackID}
 
 	// Non-author trying to edit original fictional pack must fail 403.
 	if nonOwnerEdit := doJSON(t, r, "POST", "/v1/liveries/submissions", user2Tok, map[string]any{
@@ -720,11 +722,8 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	}, "suit.png", png1024)
 	_ = doJSON(t, r, "POST", "/v1/liveries/submissions/"+nonOrigBody.SubmissionID+"/submit", user1Tok, map[string]any{})
 	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+nonOrigBody.SubmissionID+"/claim", user2Tok, nil)
-	nonOrigApp := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+nonOrigBody.SubmissionID+"/decide", user2Tok, map[string]any{"decision": "approve"})
-	var nonOrigAppOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(nonOrigApp.Body.Bytes(), &nonOrigAppOut)
+	nonOrigPackID := approveAndWaitPackID(t, pool, r, nonOrigBody.SubmissionID, user2Tok)
+	nonOrigAppOut := struct{ PackID string }{PackID: nonOrigPackID}
 	if collabDraft := doJSON(t, r, "POST", "/v1/liveries/submissions", user2Tok, map[string]any{
 		"action_type":         "update_item",
 		"target_pack_id":      nonOrigAppOut.PackID,
@@ -780,6 +779,9 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(fb2.Body.Bytes(), &fb2Body)
+	if clm2 := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fb2Body.ID+"/claim", user2Tok, nil); clm2.Code != 200 {
+		t.Fatalf("claim fb2 failed: %d", clm2.Code)
+	}
 	if rejNoReason := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fb2Body.ID+"/handle", user2Tok, map[string]any{
 		"status": "rejected",
 	}); rejNoReason.Code != 400 {
@@ -797,6 +799,9 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(fb3.Body.Bytes(), &fb3Body)
+	if clm3 := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fb3Body.ID+"/claim", user2Tok, nil); clm3.Code != 200 {
+		t.Fatalf("claim fb3 failed: %d", clm3.Code)
+	}
 	if punFb := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fb3Body.ID+"/handle", user2Tok, map[string]any{
 		"status":       "invalid_punished",
 		"handle_note":  "恶意虚假反馈",
@@ -975,30 +980,14 @@ func TestLiveryV3FeaturesPostgres(t *testing.T) {
 	if c1 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+dOrigOut.SubmissionID+"/claim", modTok, nil); c1.Code != 200 {
 		t.Fatalf("re-claim 1 failed: %d %s", c1.Code, c1.Body.String())
 	}
-	app1 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+dOrigOut.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	})
-	if app1.Code != 200 {
-		t.Fatalf("approve orig failed: %d %s", app1.Code, app1.Body.String())
-	}
-	var app1Out struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(app1.Body.Bytes(), &app1Out)
+	app1PackID := approveAndWaitPackID(t, pool, r, dOrigOut.SubmissionID, modTok)
+	app1Out := struct{ PackID string }{PackID: app1PackID}
 
 	if c2 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d2Out.SubmissionID+"/claim", modTok, nil); c2.Code != 200 {
 		t.Fatalf("claim 2 failed: %d %s", c2.Code, c2.Body.String())
 	}
-	app2 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d2Out.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	})
-	if app2.Code != 200 {
-		t.Fatalf("approve pack 2 failed: %d %s", app2.Code, app2.Body.String())
-	}
-	var app2Out struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(app2.Body.Bytes(), &app2Out)
+	app2PackID := approveAndWaitPackID(t, pool, r, d2Out.SubmissionID, modTok)
+	app2Out := struct{ PackID string }{PackID: app2PackID}
 
 	// 4. PackDetail supports ETag / 304 and hides original proof upload on updates.
 	detRes := doJSON(t, r, "GET", "/v1/liveries/packs/"+app1Out.PackID, authorTok, nil)
@@ -1127,11 +1116,7 @@ func TestLiveryV3FeaturesPostgres(t *testing.T) {
 	if cA := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+updAOut.SubmissionID+"/claim", modTok, nil); cA.Code != 200 {
 		t.Fatalf("claim updA failed: %d", cA.Code)
 	}
-	if decA := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+updAOut.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	}); decA.Code != 200 {
-		t.Fatalf("approve updA failed: %d %s", decA.Code, decA.Body.String())
-	}
+	_ = approveAndWaitPackID(t, pool, r, updAOut.SubmissionID, modTok)
 	myEd2 := doJSON(t, r, "GET", "/v1/liveries/my/submissions", editor2Tok, nil)
 	if !stringsContains(myEd2.Body.String(), `"draft_expired"`) {
 		t.Fatalf("expected updB to become draft_expired after pack update: %s", myEd2.Body.String())
@@ -1149,7 +1134,10 @@ func TestLiveryV3FeaturesPostgres(t *testing.T) {
 	}
 	_ = json.Unmarshal(fbOrig.Body.Bytes(), &fbOrigOut)
 
-	// Moderator forwards feedback to original author (requires handle_note).
+	// Moderator forwards feedback to original author (requires claim + handle_note).
+	if clmOrigFb := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbOrigOut.ID+"/claim", modTok, nil); clmOrigFb.Code != 200 {
+		t.Fatalf("claim fbOrig failed: %d", clmOrigFb.Code)
+	}
 	if fwdNoNote := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbOrigOut.ID+"/handle", modTok, map[string]any{
 		"status": "forwarded_to_author",
 	}); fwdNoNote.Code != 400 {
@@ -1189,6 +1177,9 @@ func TestLiveryV3FeaturesPostgres(t *testing.T) {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(fbSpam.Body.Bytes(), &fbSpamOut)
+	if clmSpam := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbSpamOut.ID+"/claim", modTok, nil); clmSpam.Code != 200 {
+		t.Fatalf("claim fbSpam failed: %d", clmSpam.Code)
+	}
 	if punSpam := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbSpamOut.ID+"/handle", modTok, map[string]any{
 		"status":       "invalid_punished",
 		"handle_note":  "恶意捏造问题",

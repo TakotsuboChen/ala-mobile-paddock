@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
+	"github.com/TakotsuboChen/ala-mobile-paddock/controller"
 	"github.com/TakotsuboChen/ala-mobile-paddock/model"
 	"github.com/TakotsuboChen/ala-mobile-paddock/router"
 	"github.com/TakotsuboChen/ala-mobile-paddock/service"
@@ -256,16 +257,8 @@ func TestLiveryR2StagingSeparationFailClosedSplitDomainsAndTwoStageMigration(t *
 	if clm := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+legDraftOut.SubmissionID+"/claim", modTok, nil); clm.Code != 200 {
 		t.Fatalf("legacy claim failed: %d %s", clm.Code, clm.Body.String())
 	}
-	legDecide := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+legDraftOut.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	})
-	if legDecide.Code != 200 {
-		t.Fatalf("legacy approve failed: %d %s", legDecide.Code, legDecide.Body.String())
-	}
-	var legApproveOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(legDecide.Body.Bytes(), &legApproveOut)
+	legPackID := approveAndWaitPackID(t, pool, r, legDraftOut.SubmissionID, modTok)
+	legApproveOut := struct{ PackID string }{PackID: legPackID}
 
 	// 3. Configure R2 + split preview/blob CDN + DogeCloud Type-A via admin API & run full self-test.
 	saveOK := doJSON(t, r, "PUT", "/api/paddock/settings/livery-storage", adminTok, map[string]any{
@@ -367,9 +360,12 @@ func TestLiveryR2StagingSeparationFailClosedSplitDomainsAndTwoStageMigration(t *
 		t.Fatalf("r2 claim failed: %d %s", clm.Code, clm.Body.String())
 	}
 
-	// Force R2 blob PUT failure -> Fail-Closed 502 rollback: neither R2 nor Garage prod mirror leaks orphaned objects
-	// (pre-existing legacy 'garage' packs in garageStore remain untouched), staging stays intact,
-	// and retrying after R2 recovery synchronously publishes to R2 + Garage Hot Mirror + Core Shield!
+	restoreRetry := controller.SetAsyncPublishRetryDelaysForTest([]time.Duration{0, 10 * time.Millisecond})
+	defer restoreRetry()
+
+	// Force R2 blob PUT failure -> /decide returns 200 {status: "publishing"} immediately, then background
+	// async publish exhausts fast retries, rolls back to 'pending', leaves 0 orphaned objects in R2 or Garage,
+	// and retrying after R2 recovery publishes cleanly to R2 + Garage Hot Mirror + Core Shield!
 	garageProdBeforeFail := make(map[string]struct{})
 	for k := range garageStore {
 		if strings.HasPrefix(k, "/avatars/liveries/previews/") || strings.HasPrefix(k, "/avatars/liveries/blobs/") {
@@ -380,8 +376,14 @@ func TestLiveryR2StagingSeparationFailClosedSplitDomainsAndTwoStageMigration(t *
 	failDecide := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+r2DraftOut.SubmissionID+"/decide", modTok, map[string]any{
 		"decision": "approve",
 	})
-	if failDecide.Code != http.StatusBadGateway {
-		t.Fatalf("expected 502 Fail-Closed when R2 blob PUT fails, got %d %s", failDecide.Code, failDecide.Body.String())
+	if failDecide.Code != 200 || !stringsContains(failDecide.Body.String(), `"publishing"`) {
+		t.Fatalf("expected 200 {status: publishing} immediately from async decide, got %d %s", failDecide.Code, failDecide.Body.String())
+	}
+	controller.WaitAsyncLiveryPublishesForTest()
+	var rbStatus string
+	_ = pool.QueryRow(ctx, `SELECT status FROM livery_submissions WHERE id = $1`, r2DraftOut.SubmissionID).Scan(&rbStatus)
+	if rbStatus != "pending" {
+		t.Fatalf("expected failed async publish to roll submission back to 'pending', got %q", rbStatus)
 	}
 	r2Mu.Lock()
 	r2AfterFail := len(r2Store)
@@ -397,18 +399,13 @@ func TestLiveryR2StagingSeparationFailClosedSplitDomainsAndTwoStageMigration(t *
 		}
 	}
 
-	// Recover R2 and retry approval -> synchronous R2 promotion succeeds and retains Garage Hot Mirror!
+	// Recover R2, reclaim, and retry approval -> async R2 promotion succeeds and retains Garage Hot Mirror!
 	r2ForceBlobFail.Store(false)
-	okDecide := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+r2DraftOut.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	})
-	if okDecide.Code != 200 {
-		t.Fatalf("r2 approve retry failed after R2 recovery: %d %s", okDecide.Code, okDecide.Body.String())
+	if clm2 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+r2DraftOut.SubmissionID+"/claim", modTok, nil); clm2.Code != 200 {
+		t.Fatalf("r2 re-claim failed: %d %s", clm2.Code, clm2.Body.String())
 	}
-	var r2ApproveOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(okDecide.Body.Bytes(), &r2ApproveOut)
+	r2ApprovePackID := approveAndWaitPackID(t, pool, r, r2DraftOut.SubmissionID, modTok)
+	r2ApproveOut := struct{ PackID string }{PackID: r2ApprovePackID}
 
 	var newItemID, newPreviewKey, newBlobKey, newItemBackend string
 	if err := pool.QueryRow(ctx, `
@@ -860,13 +857,22 @@ func TestLiveryFullChainPerfAndConcurrency(t *testing.T) {
 		t.Fatalf("claim failed: %d %s", clm.Code, clm.Body.String())
 	}
 
-	// Verify strict Fail-Closed rollback under injected partial R2 failure, then retry publishes to R2 + Core Shield pre-warm!
+	restorePerfRetry := controller.SetAsyncPublishRetryDelaysForTest([]time.Duration{0})
+	defer restorePerfRetry()
+
+	// Verify strict Fail-Closed rollback under injected partial R2 failure, then reclaim & retry publishes to R2 + Core Shield pre-warm!
 	r2ArmSingleBlobFail.Store(true)
 	failApprove := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+draftOut.SubmissionID+"/decide", modTok, map[string]any{
 		"decision": "approve",
 	})
-	if failApprove.Code != http.StatusBadGateway {
-		t.Fatalf("expected 502 Fail-Closed on single blob R2 failure, got %d %s", failApprove.Code, failApprove.Body.String())
+	if failApprove.Code != 200 || !stringsContains(failApprove.Body.String(), `"publishing"`) {
+		t.Fatalf("expected 200 {status: publishing} on async approve, got %d %s", failApprove.Code, failApprove.Body.String())
+	}
+	controller.WaitAsyncLiveryPublishesForTest()
+	var perfRbStatus string
+	_ = pool.QueryRow(ctx, `SELECT status FROM livery_submissions WHERE id = $1`, draftOut.SubmissionID).Scan(&perfRbStatus)
+	if perfRbStatus != "pending" {
+		t.Fatalf("expected failed async publish to roll back to 'pending', got %q", perfRbStatus)
 	}
 	r2Mu.Lock()
 	leakedR2Count := len(r2Store)
@@ -880,7 +886,7 @@ func TestLiveryFullChainPerfAndConcurrency(t *testing.T) {
 		}
 	}
 
-	// Clear failure injection & retry approve -> all 4 slots published to R2, Core Shield already warmed BEFORE 200 OK!
+	// Clear failure injection, reclaim & retry approve -> all 4 slots published to R2, Core Shield warmed before 'approved'!
 	r2ArmSingleBlobFail.Store(false)
 	r2Mu.Lock()
 	r2PinnedFailBlobKey = ""
@@ -888,16 +894,11 @@ func TestLiveryFullChainPerfAndConcurrency(t *testing.T) {
 	r2Mu.Unlock()
 	cdnWarmHitsBeforeApprove := cdnWarmHits.Load()
 
-	okApprove := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+draftOut.SubmissionID+"/decide", modTok, map[string]any{
-		"decision": "approve",
-	})
-	if okApprove.Code != 200 {
-		t.Fatalf("approve retry failed after R2 recovery: %d %s", okApprove.Code, okApprove.Body.String())
+	if clmPerf2 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+draftOut.SubmissionID+"/claim", modTok, nil); clmPerf2.Code != 200 {
+		t.Fatalf("re-claim after rollback failed: %d %s", clmPerf2.Code, clmPerf2.Body.String())
 	}
-	var appOut struct {
-		PackID string `json:"pack_id"`
-	}
-	_ = json.Unmarshal(okApprove.Body.Bytes(), &appOut)
+	appOutPackID := approveAndWaitPackID(t, pool, r, draftOut.SubmissionID, modTok)
+	appOut := struct{ PackID string }{PackID: appOutPackID}
 
 	var r2PromotedCount int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM livery_items WHERE pack_id = $1 AND storage_backend = 'r2'`, appOut.PackID).Scan(&r2PromotedCount)
@@ -1139,6 +1140,326 @@ func TestLiveryFullChainPerfAndConcurrency(t *testing.T) {
 	r.ServeHTTP(histPrevRec, histPrevReq)
 	if histPrevRec.Code != http.StatusOK || !bytes.Equal(histPrevRec.Body.Bytes(), ossPreviewBytes) {
 		t.Fatalf("expected 200 historical OSS staging preview, got %d len=%d", histPrevRec.Code, histPrevRec.Body.Len())
+	}
+}
+
+func TestLiveryR2NationwidePublishGateAndModeratorNote(t *testing.T) {
+	garageStore := map[string][]byte{}
+	pool, r, _, cleanup := setupLiveryR2Env(t, nil, garageStore)
+	defer cleanup()
+	ctx := context.Background()
+
+	var r2Mu sync.Mutex
+	r2Store := map[string][]byte{}
+	r2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		key := strings.TrimPrefix(req.URL.Path, "/livery-r2-bucket/")
+		r2Mu.Lock()
+		defer r2Mu.Unlock()
+		switch req.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(req.Body)
+			r2Store[key] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := r2Store[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodHead:
+			if _, ok := r2Store[key]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			delete(r2Store, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer r2Srv.Close()
+
+	var edgeMu sync.Mutex
+	var failOuterVIPs atomic.Bool
+	edgeHitsByVIP := map[string]map[string]int{
+		"vip1": {},
+		"vip2": {},
+		"vip3": {},
+	}
+	makeVIP := func(tag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if tag != "vip1" && failOuterVIPs.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			cleanKey := strings.TrimLeft(req.URL.Path, "/")
+			r2Mu.Lock()
+			b, ok := r2Store[cleanKey]
+			r2Mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			edgeMu.Lock()
+			edgeHitsByVIP[tag][cleanKey]++
+			edgeMu.Unlock()
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(b)
+		}))
+	}
+	vip1 := makeVIP("vip1")
+	defer vip1.Close()
+	vip2 := makeVIP("vip2")
+	defer vip2.Close()
+	vip3 := makeVIP("vip3")
+	defer vip3.Close()
+
+	restoreWarm := service.SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+		return []string{
+			strings.TrimPrefix(vip1.URL, "http://"),
+			strings.TrimPrefix(vip2.URL, "http://"),
+			strings.TrimPrefix(vip3.URL, "http://"),
+		}, nil
+	}, 1*time.Millisecond, 1*time.Millisecond)
+	defer restoreWarm()
+
+	restoreRetry := controller.SetAsyncPublishRetryDelaysForTest([]time.Duration{0})
+	defer restoreRetry()
+
+	adminLogin := doJSON(t, r, "POST", "/api/user/login", "", map[string]string{
+		"username": "Takotsubo",
+		"password": "admin-secret-pw",
+	})
+	var adminBundle struct {
+		Data struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(adminLogin.Body.Bytes(), &adminBundle)
+	adminTok := adminBundle.Data.AccessToken
+
+	if save := doJSON(t, r, "PUT", "/api/paddock/settings/livery-storage", adminTok, map[string]any{
+		"livery_storage_mode":     "r2",
+		"livery_r2_endpoint":      r2Srv.URL,
+		"livery_r2_bucket":        "livery-r2-bucket",
+		"livery_r2_key_id":        "ak-r2",
+		"livery_r2_key_secret":    "sk-r2",
+		"livery_r2_use_proxy":     false,
+		"livery_public_base":      "http://livery-gate.test.local",
+		"livery_blob_public_base": "http://livery-gate.test.local",
+		"livery_cdn_auth_type":    "none",
+		"livery_cdn_auto_warm":    true,
+	}); save.Code != 200 {
+		t.Fatalf("save settings failed: %d %s", save.Code, save.Body.String())
+	}
+
+	_, authorTok := insertDriverUserWithSession(t, ctx, pool, "GateAuthor")
+	modID, modTok := insertDriverUserWithSession(t, ctx, pool, "GateMod")
+	_, reporterTok := insertDriverUserWithSession(t, ctx, pool, "GateReporter")
+	_, _ = pool.Exec(ctx, `UPDATE users SET is_livery_moderator = TRUE WHERE id = $1`, modID)
+
+	pngData := makeTestPNG(t, 1024, 1024, color.RGBA{R: 50, G: 160, B: 230, A: 255})
+
+	// 1. Create submission with author review_note; while vip2/vip3 fail warmup gate, approval must NOT publish.
+	d1 := doJSON(t, r, "POST", "/v1/liveries/submissions", authorTok, map[string]any{
+		"action_type": "create_pack",
+		"category":    "fictional",
+		"pack_kind":   "single",
+		"era":         1,
+		"title":       "Gate Rollback Pack",
+		"is_original": false,
+		"review_note": "作者请审核说明",
+	})
+	var d1Out struct {
+		SubmissionID string `json:"submission_id"`
+	}
+	_ = json.Unmarshal(d1.Body.Bytes(), &d1Out)
+	if up := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+d1Out.SubmissionID+"/files", authorTok, map[string]string{
+		"era": "1", "team_id": "11", "slot_type": "livery",
+	}, "car.png", pngData); up.Code != 200 {
+		t.Fatalf("upload failed: %d %s", up.Code, up.Body.String())
+	}
+	if sub := doJSON(t, r, "POST", "/v1/liveries/submissions/"+d1Out.SubmissionID+"/submit", authorTok, map[string]any{}); sub.Code != 200 {
+		t.Fatalf("submit failed: %d %s", sub.Code, sub.Body.String())
+	}
+	if clm := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d1Out.SubmissionID+"/claim", modTok, nil); clm.Code != 200 {
+		t.Fatalf("claim failed: %d %s", clm.Code, clm.Body.String())
+	}
+
+	failOuterVIPs.Store(true)
+	failDecide := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d1Out.SubmissionID+"/decide", modTok, map[string]any{
+		"decision": "approve",
+		"reason":   "备注测试将被回滚",
+	})
+	if failDecide.Code != 200 || !stringsContains(failDecide.Body.String(), `"publishing"`) {
+		t.Fatalf("expected 200 publishing, got %d %s", failDecide.Code, failDecide.Body.String())
+	}
+	// While publishing or failed gate, market must NOT list unpublished pack.
+	controller.WaitAsyncLiveryPublishesForTest()
+	var d1Status string
+	_ = pool.QueryRow(ctx, `SELECT status FROM livery_submissions WHERE id = $1`, d1Out.SubmissionID).Scan(&d1Status)
+	if d1Status != "pending" {
+		t.Fatalf("expected failed warmup gate to roll back to pending, got %q", d1Status)
+	}
+	mktEmpty := doJSON(t, r, "GET", "/v1/liveries/market", authorTok, nil)
+	if stringsContains(mktEmpty.Body.String(), "Gate Rollback Pack") {
+		t.Fatalf("failed warmup gate leaked pack into market: %s", mktEmpty.Body.String())
+	}
+	r2Mu.Lock()
+	r2Leaked := len(r2Store)
+	r2Mu.Unlock()
+	if r2Leaked != 0 {
+		t.Fatalf("expected 0 R2 objects after warmup gate rollback, got %d", r2Leaked)
+	}
+
+	// 2. Recover all VIPs, reclaim, approve with moderator note -> all 3 VIPs must warm BEFORE approved,
+	// and /my/submissions must preserve both moderator review_reason AND author meta.review_note.
+	failOuterVIPs.Store(false)
+	if clm2 := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d1Out.SubmissionID+"/claim", modTok, nil); clm2.Code != 200 {
+		t.Fatalf("reclaim failed: %d %s", clm2.Code, clm2.Body.String())
+	}
+	okDecide := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d1Out.SubmissionID+"/decide", modTok, map[string]any{
+		"decision": "approve",
+		"reason":   "同意上架，已预热全国节点",
+	})
+	if okDecide.Code != 200 {
+		t.Fatalf("approve failed: %d %s", okDecide.Code, okDecide.Body.String())
+	}
+	controller.WaitAsyncLiveryPublishesForTest()
+
+	var pack1ID, st1 string
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(target_pack_id::text, ''), status FROM livery_submissions WHERE id = $1`, d1Out.SubmissionID).Scan(&pack1ID, &st1)
+	if st1 != "approved" || pack1ID == "" {
+		t.Fatalf("expected approved with packID, got status=%q pack=%q", st1, pack1ID)
+	}
+	var prevKey1, blobKey1 string
+	_ = pool.QueryRow(ctx, `SELECT preview_key, blob_key FROM livery_items WHERE pack_id = $1`, pack1ID).Scan(&prevKey1, &blobKey1)
+	edgeMu.Lock()
+	for _, vipName := range []string{"vip1", "vip2", "vip3"} {
+		if edgeHitsByVIP[vipName][prevKey1] == 0 || edgeHitsByVIP[vipName][blobKey1] == 0 {
+			edgeMu.Unlock()
+			t.Fatalf("expected %s to warm both %s and %s before publish completed, hits=%+v", vipName, prevKey1, blobKey1, edgeHitsByVIP)
+		}
+	}
+	edgeMu.Unlock()
+
+	mySubs := doJSON(t, r, "GET", "/v1/liveries/my/submissions", authorTok, nil)
+	var mySubsBody struct {
+		Items []struct {
+			ID           string `json:"id"`
+			Status       string `json:"status"`
+			ReviewReason string `json:"review_reason"`
+			Meta         struct {
+				ReviewNote string `json:"review_note"`
+			} `json:"meta"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(mySubs.Body.Bytes(), &mySubsBody)
+	foundNote := false
+	for _, it := range mySubsBody.Items {
+		if it.ID == d1Out.SubmissionID {
+			foundNote = true
+			if it.ReviewReason != "同意上架，已预热全国节点" || it.Meta.ReviewNote != "作者请审核说明" {
+				t.Fatalf("expected preserved review_reason and review_note, got %+v", it)
+			}
+		}
+	}
+	if !foundNote {
+		t.Fatalf("submission %s missing from /my/submissions", d1Out.SubmissionID)
+	}
+
+	// 3. Approve without moderator note -> review_reason MUST remain empty string (no synthetic default).
+	d2 := doJSON(t, r, "POST", "/v1/liveries/submissions", authorTok, map[string]any{
+		"action_type": "create_pack",
+		"category":    "fictional",
+		"pack_kind":   "single",
+		"era":         1,
+		"title":       "No Reason Pack",
+		"is_original": true,
+	})
+	var d2Out struct {
+		SubmissionID string `json:"submission_id"`
+	}
+	_ = json.Unmarshal(d2.Body.Bytes(), &d2Out)
+	_ = doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+d2Out.SubmissionID+"/files", authorTok, map[string]string{
+		"era": "1", "team_id": "12", "slot_type": "livery",
+	}, "car2.png", pngData)
+	_ = doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+d2Out.SubmissionID+"/proofs", authorTok, nil, "proof.png", pngData)
+	_ = doJSON(t, r, "POST", "/v1/liveries/submissions/"+d2Out.SubmissionID+"/submit", authorTok, map[string]any{})
+	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+d2Out.SubmissionID+"/claim", modTok, nil)
+	pack2ID := approveAndWaitPackID(t, pool, r, d2Out.SubmissionID, modTok)
+
+	mySubs2 := doJSON(t, r, "GET", "/v1/liveries/my/submissions", authorTok, nil)
+	_ = json.Unmarshal(mySubs2.Body.Bytes(), &mySubsBody)
+	for _, it := range mySubsBody.Items {
+		if it.ID == d2Out.SubmissionID && it.ReviewReason != "" {
+			t.Fatalf("expected empty review_reason when moderator left note blank, got %q", it.ReviewReason)
+		}
+	}
+
+	// 4. Sponsor approval with empty note leaves feedback.handle_note empty; author_punished without delete_pack stays visible in received_items.
+	sp := doMultipartLiveryFile(t, r, "/v1/liveries/sponsor-proofs", reporterTok, nil, "pay.png", pngData)
+	var spOut struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(sp.Body.Bytes(), &spOut)
+	_ = doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+spOut.ID+"/claim", modTok, nil)
+	if hSp := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+spOut.ID+"/handle", modTok, map[string]any{
+		"status":               "sponsor_approved",
+		"sponsor_amount_cents": 100,
+		"handle_note":          "",
+	}); hSp.Code != 200 {
+		t.Fatalf("sponsor approve failed: %d %s", hSp.Code, hSp.Body.String())
+	}
+	repFbs := doJSON(t, r, "GET", "/v1/liveries/my/feedbacks", reporterTok, nil)
+	var repPayload struct {
+		SentItems []struct {
+			ID         string `json:"id"`
+			HandleNote string `json:"handle_note"`
+		} `json:"sent_items"`
+	}
+	_ = json.Unmarshal(repFbs.Body.Bytes(), &repPayload)
+	for _, sItem := range repPayload.SentItems {
+		if sItem.ID == spOut.ID && sItem.HandleNote != "" {
+			t.Fatalf("expected empty handle_note on sponsor approval without note, got %q", sItem.HandleNote)
+		}
+	}
+
+	fbPunish := doJSON(t, r, "POST", "/v1/liveries/packs/"+pack2ID+"/feedback", reporterTok, map[string]any{
+		"content": "车徽违规保留涂装测试",
+	})
+	var fbPOut struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(fbPunish.Body.Bytes(), &fbPOut)
+	_ = doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbPOut.ID+"/claim", modTok, nil)
+	delFalse := false
+	if hp := doJSON(t, r, "POST", "/v1/liveries/mod/feedbacks/"+fbPOut.ID+"/handle", modTok, map[string]any{
+		"status":       "author_punished",
+		"penalty_kind": "cooldown",
+		"penalty_days": 7,
+		"handle_note":  "警告冷却处理",
+		"delete_pack":  delFalse,
+	}); hp.Code != 200 {
+		t.Fatalf("author_punished without delete failed: %d %s", hp.Code, hp.Body.String())
+	}
+	authorFbs := doJSON(t, r, "GET", "/v1/liveries/my/feedbacks", authorTok, nil)
+	var authorFbPayload struct {
+		ReceivedItems []struct {
+			ID         string `json:"id"`
+			Status     string `json:"status"`
+			HandleNote string `json:"handle_note"`
+		} `json:"received_items"`
+	}
+	_ = json.Unmarshal(authorFbs.Body.Bytes(), &authorFbPayload)
+	sawPunish := false
+	for _, ri := range authorFbPayload.ReceivedItems {
+		if ri.ID == fbPOut.ID && ri.Status == "author_punished" && ri.HandleNote == "警告冷却处理" {
+			sawPunish = true
+		}
+	}
+	if !sawPunish {
+		t.Fatalf("expected author_punished feedback note visible in received_items, got %+v", authorFbPayload.ReceivedItems)
 	}
 }
 

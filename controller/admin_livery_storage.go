@@ -24,24 +24,28 @@ func ApiAdminSettingsLiveryStorageGet(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		stats, _ := service.QueryLiveryR2Stats(ctx, pool)
+		quotaCfg := service.LoadLiveryQuotaConfig(ctx, pool)
 		common.ApiSuccess(c, gin.H{
-			"livery_storage_mode":      cfg.Mode,
-			"livery_r2_endpoint":       cfg.RawR2Endpoint,
-			"livery_r2_bucket":         cfg.RawR2Bucket,
-			"livery_r2_key_id":         cfg.RawR2KeyID,
-			"livery_r2_key_secret_set": cfg.RawR2KeySet,
-			"livery_r2_use_proxy":      cfg.R2UseProxy,
-			"r2_configured":            cfg.R2 != nil,
-			"livery_public_base":       cfg.PublicBase,
-			"livery_blob_public_base":  cfg.BlobPublicBase,
-			"effective_preview_base":   cfg.EffectivePreviewBase(),
-			"effective_blob_base":      cfg.EffectiveBlobBase(),
-			"livery_cdn_auth_type":     string(cfg.CDNAuth.Type),
-			"livery_cdn_auth_key_set":  cfg.CDNAuth.SecretKey != "",
-			"livery_cdn_auth_param":    cfg.CDNAuth.ParamName,
-			"livery_cdn_auth_ttl":      cfg.CDNAuth.EffectiveTTL(),
-			"livery_cdn_auto_warm":     cfg.CDNAutoWarm,
-			"stats":                    stats,
+			"livery_storage_mode":             cfg.Mode,
+			"livery_r2_endpoint":              cfg.RawR2Endpoint,
+			"livery_r2_bucket":                cfg.RawR2Bucket,
+			"livery_r2_key_id":                cfg.RawR2KeyID,
+			"livery_r2_key_secret_set":        cfg.RawR2KeySet,
+			"livery_r2_use_proxy":             cfg.R2UseProxy,
+			"r2_configured":                   cfg.R2 != nil,
+			"livery_public_base":              cfg.PublicBase,
+			"livery_blob_public_base":         cfg.BlobPublicBase,
+			"effective_preview_base":          cfg.EffectivePreviewBase(),
+			"effective_blob_base":             cfg.EffectiveBlobBase(),
+			"livery_cdn_auth_type":            string(cfg.CDNAuth.Type),
+			"livery_cdn_auth_key_set":         cfg.CDNAuth.SecretKey != "",
+			"livery_cdn_auth_param":           cfg.CDNAuth.ParamName,
+			"livery_cdn_auth_ttl":             cfg.CDNAuth.EffectiveTTL(),
+			"livery_cdn_auto_warm":            cfg.CDNAutoWarm,
+			"livery_monthly_base_quota_mb":    quotaCfg.BaseQuotaMB,
+			"livery_contrib_bonus_mb":         quotaCfg.ContribBonusMB,
+			"livery_sponsor_bonus_mb_per_yuan": quotaCfg.SponsorBonusMBPerYuan,
+			"stats":                           stats,
 		})
 	}
 }
@@ -62,9 +66,12 @@ func ApiAdminSettingsLiveryStorageUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			CDNAuthType        string `json:"livery_cdn_auth_type"`
 			CDNAuthKey         string `json:"livery_cdn_auth_key"`
 			ClearCDNAuthKey    bool   `json:"clear_cdn_auth_key"`
-			CDNAuthParam       string `json:"livery_cdn_auth_param"`
-			CDNAuthTTL         int64  `json:"livery_cdn_auth_ttl"`
-			CDNAutoWarm        *bool  `json:"livery_cdn_auto_warm"`
+			CDNAuthParam          string `json:"livery_cdn_auth_param"`
+			CDNAuthTTL            int64  `json:"livery_cdn_auth_ttl"`
+			CDNAutoWarm           *bool  `json:"livery_cdn_auto_warm"`
+			MonthlyBaseQuotaMB    *int64 `json:"livery_monthly_base_quota_mb"`
+			ContribBonusMB        *int64 `json:"livery_contrib_bonus_mb"`
+			SponsorBonusMBPerYuan *int64 `json:"livery_sponsor_bonus_mb_per_yuan"`
 		}
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
 			common.ApiError(c, http.StatusBadRequest, "参数无效")
@@ -134,6 +141,27 @@ func ApiAdminSettingsLiveryStorageUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		if req.CDNAutoWarm != nil {
 			pairs["livery_cdn_auto_warm"] = boolToConfigFlag(*req.CDNAutoWarm)
+		}
+		if req.MonthlyBaseQuotaMB != nil {
+			if *req.MonthlyBaseQuotaMB < 1 || *req.MonthlyBaseQuotaMB > 102400 {
+				common.ApiError(c, http.StatusBadRequest, "每月基础下载流量需在 1 ~ 102400 MB 之间")
+				return
+			}
+			pairs["livery_monthly_base_quota_mb"] = strconv.FormatInt(*req.MonthlyBaseQuotaMB, 10)
+		}
+		if req.ContribBonusMB != nil {
+			if *req.ContribBonusMB < 0 || *req.ContribBonusMB > 10240 {
+				common.ApiError(c, http.StatusBadRequest, "每次贡献涂装提额需在 0 ~ 10240 MB 之间")
+				return
+			}
+			pairs["livery_contrib_bonus_mb"] = strconv.FormatInt(*req.ContribBonusMB, 10)
+		}
+		if req.SponsorBonusMBPerYuan != nil {
+			if *req.SponsorBonusMBPerYuan < 0 || *req.SponsorBonusMBPerYuan > 10240 {
+				common.ApiError(c, http.StatusBadRequest, "每赞助 1 元提额需在 0 ~ 10240 MB 之间")
+				return
+			}
+			pairs["livery_sponsor_bonus_mb_per_yuan"] = strconv.FormatInt(*req.SponsorBonusMBPerYuan, 10)
 		}
 		if req.ClearR2KeySecret {
 			pairs["livery_r2_key_secret"] = ""

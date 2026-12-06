@@ -192,6 +192,7 @@ const subStatusText: Record<string, string> = {
   draft_expired: '草稿已失效',
   pending: '待认领',
   claimed: '审核中',
+  publishing: '审核通过，正在缓存',
   approved: '已上架',
   rejected_editable: '打回待改',
   deleted_violation: '违规已删',
@@ -538,6 +539,7 @@ export function AdminLiveriesManagePage() {
                     <SelectItem value='all'>全部非草稿提交</SelectItem>
                     <SelectItem value='pending'>待认领 (pending)</SelectItem>
                     <SelectItem value='claimed'>审核中 (claimed)</SelectItem>
+                    <SelectItem value='publishing'>审核通过，正在缓存</SelectItem>
                     <SelectItem value='approved'>已上架 (approved)</SelectItem>
                     <SelectItem value='rejected_editable'>打回待改</SelectItem>
                     <SelectItem value='deleted_violation'>违规已删除</SelectItem>

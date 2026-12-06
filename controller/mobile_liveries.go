@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
@@ -76,6 +77,16 @@ func releaseExpiredClaims(ctx context.Context, pool *pgxpool.Pool) {
 		SET status = 'pending', claimed_by = NULL, claim_expires_at = NULL, updated_at = now()
 		WHERE status = 'claimed' AND claim_expires_at <= now()
 	`)
+	_, _ = pool.Exec(ctx, `
+		UPDATE livery_feedbacks
+		SET status = 'pending', claimed_by = NULL, claim_expires_at = NULL, updated_at = now()
+		WHERE status = 'claimed' AND (claim_expires_at IS NULL OR claim_expires_at <= now())
+	`)
+	_, _ = pool.Exec(ctx, `
+		UPDATE livery_submissions
+		SET status = 'pending', claimed_by = NULL, claim_expires_at = NULL, review_reason = '', reviewed_by = NULL, updated_at = now()
+		WHERE status = 'publishing' AND updated_at <= now() - interval '3 minutes'
+	`)
 }
 
 // ReleaseExpiredLiveryClaims exposes expired-claim cleanup for periodic background sweeps.
@@ -137,6 +148,8 @@ func MobileLiveryCatalog(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		modPendingCount := modPendingSubs + modPendingFeedbacks
 
+		quota, _ := service.ComputeUserLiveryQuota(ctx, pool, uid, isMod, time.Now())
+
 		respSeasons := seasons
 		if seasonsUnchanged {
 			respSeasons = nil
@@ -147,6 +160,7 @@ func MobileLiveryCatalog(pool *pgxpool.Pool) gin.HandlerFunc {
 			"seasons_etag":      seasonsETag,
 			"seasons_unchanged": seasonsUnchanged,
 			"teams":             constant.LiveryTeams,
+			"quota":             quota,
 			"permissions": gin.H{
 				"is_moderator":                 isMod,
 				"mod_pending_count":            modPendingCount,
@@ -174,6 +188,27 @@ func MobileLiveryCatalog(pool *pgxpool.Pool) gin.HandlerFunc {
 				"normalize_edges":     []int{1024, 2048},
 			},
 		})
+	}
+}
+
+// MobileLiveryQuotaGet handles GET /v1/liveries/quota.
+func MobileLiveryQuotaGet(pool *pgxpool.Pool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := c.Request.Context()
+		uid := middleware.MustMobileUID(c)
+		st, err := loadLiveryAccountState(ctx, pool, uid)
+		if err != nil {
+			common.MobileError(c, http.StatusUnauthorized, "用户不存在")
+			return
+		}
+		banStatus, _, _ := model.FormatCooldownSummary(st.PaddockBanned, st.LiveryBanned, st.LiveryBanUntil, st.LiveryBanReason, time.Now())
+		isMod := st.IsLiveryModerator && banStatus == "active"
+		quota, err := service.ComputeUserLiveryQuota(ctx, pool, uid, isMod, time.Now())
+		if err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "查询下载流量配额失败")
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"quota": quota})
 	}
 }
 
@@ -493,11 +528,22 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		_ = pool.QueryRow(ctx, `
 			SELECT EXISTS (
 				SELECT 1 FROM livery_submissions
-				WHERE target_pack_id = $1 AND status IN ('pending', 'claimed')
+				WHERE target_pack_id = $1 AND status IN ('pending', 'claimed', 'publishing')
 			)
 		`, packID).Scan(&hasPendingUpdate)
 
-		etagSeed := fmt.Sprintf("%s|%d|%d|%d|%d|%v|%v|%v", packID.String(), bundleVer, updatedAt.UnixNano(), dlCount, myVer, isMod, hasPendingUpdate, ownerID == uid)
+		var totalBlobSize int64
+		var uniqueAuthorCount int
+		var soleAuthorIDStr string
+		_ = pool.QueryRow(ctx, `
+			SELECT COALESCE(SUM(blob_size), 0)::bigint,
+			       COUNT(DISTINCT author_user_id)::int,
+			       CASE WHEN COUNT(DISTINCT author_user_id) = 1 THEN MIN(author_user_id::text) ELSE '' END
+			FROM livery_items
+			WHERE pack_id = $1
+		`, packID).Scan(&totalBlobSize, &uniqueAuthorCount, &soleAuthorIDStr)
+
+		etagSeed := fmt.Sprintf("%s|%d|%d|%d|%d|%v|%v|%v|%d|%d", packID.String(), bundleVer, updatedAt.UnixNano(), dlCount, myVer, isMod, hasPendingUpdate, ownerID == uid, totalBlobSize, uniqueAuthorCount)
 		etag := computeShortETag([]byte(etagSeed))
 		if headerMatchesETag(c, etag) {
 			c.Header("ETag", etag)
@@ -620,10 +666,14 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				"updated_at":            common.FormatBeijing(updatedAt),
 				"my_downloaded_version": myVer,
 				"has_update":            myVer > 0 && bundleVer > myVer,
-				"can_owner_edit":        ownerID == uid && category == "fictional" && isOriginal,
-				"can_collaborate":       category != "fictional" || !isOriginal,
-				"is_moderator":          isMod,
-				"has_pending_update":    hasPendingUpdate,
+				"can_owner_edit":           ownerID == uid && category == "fictional" && isOriginal,
+				"can_collaborate":          category != "fictional" || !isOriginal,
+				"is_moderator":             isMod,
+				"has_pending_update":       hasPendingUpdate,
+				"total_blob_size":          totalBlobSize,
+				"unique_contributor_count": uniqueAuthorCount,
+				"sole_contributor_user_id": soleAuthorIDStr,
+				"is_sole_contributor_self": uniqueAuthorCount == 1 && soleAuthorIDStr == uid.String(),
 			},
 			"items": items,
 		})
@@ -747,6 +797,29 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
+		haveSet := make(map[string]struct{})
+		if c.Request.Body != nil {
+			if rawBody, rErr := io.ReadAll(io.LimitReader(c.Request.Body, 512*1024)); rErr == nil && len(bytesTrimSpace(rawBody)) > 0 {
+				var req struct {
+					HaveSHA256s []string `json:"have_sha256s"`
+				}
+				if json.Unmarshal(rawBody, &req) == nil {
+					for _, s := range req.HaveSHA256s {
+						clean := strings.ToLower(strings.TrimSpace(s))
+						if len(clean) == 64 {
+							haveSet[clean] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+
+		isMod := false
+		if acct, aErr := loadLiveryAccountState(ctx, pool, uid); aErr == nil {
+			bStat, _, _ := model.FormatCooldownSummary(acct.PaddockBanned, acct.LiveryBanned, acct.LiveryBanUntil, acct.LiveryBanReason, time.Now())
+			isMod = acct.IsLiveryModerator && bStat == "active"
+		}
+
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "创建事务失败")
@@ -768,6 +841,106 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 		if err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "查询涂装失败")
 			return
+		}
+
+		rows, err := tx.Query(ctx, `
+			SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
+			       i.paint_metallic, i.finish_matte, i.canonical_name,
+			       i.preview_key, i.blob_key, i.storage_backend, i.blob_sha256, i.blob_size,
+			       i.item_version, COALESCE(u.username, '')
+			FROM livery_items i
+			LEFT JOIN users u ON u.id = i.author_user_id
+			WHERE i.pack_id = $1
+			ORDER BY i.sort_order ASC, i.era ASC, i.team_id ASC, i.slot_type ASC
+		`, packID)
+		if err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "读取涂装文件列表失败")
+			return
+		}
+
+		type rawItemRow struct {
+			iid      uuid.UUID
+			era      int16
+			teamID   int16
+			slotType string
+			carDrvID int16
+			paintM   int16
+			finishM  int16
+			canon    string
+			prevKey  string
+			blobKey  string
+			backend  string
+			sha      string
+			bSize    int
+			itemVer  int64
+			author   string
+		}
+		var rawItems []rawItemRow
+		var requiredBytes int64
+		for rows.Next() {
+			var r rawItemRow
+			if err := rows.Scan(
+				&r.iid, &r.era, &r.teamID, &r.slotType, &r.carDrvID,
+				&r.paintM, &r.finishM, &r.canon, &r.prevKey, &r.blobKey, &r.backend,
+				&r.sha, &r.bSize, &r.itemVer, &r.author,
+			); err != nil {
+				rows.Close()
+				common.MobileError(c, http.StatusInternalServerError, "解析下载列表失败")
+				return
+			}
+			rawItems = append(rawItems, r)
+			if _, ok := haveSet[strings.ToLower(strings.TrimSpace(r.sha))]; !ok && r.bSize > 0 {
+				requiredBytes += int64(r.bSize)
+			}
+		}
+		rows.Close()
+
+		dlNow := time.Now()
+		ym := service.CurrentLiveryQuotaMonth(dlNow)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO user_livery_quota_usage (user_id, year_month, used_bytes)
+			VALUES ($1, $2, 0)
+			ON CONFLICT (user_id, year_month) DO NOTHING
+		`, uid, ym); err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "初始化本月下载流量记录失败")
+			return
+		}
+		var lockedUsed int64
+		if err := tx.QueryRow(ctx, `
+			SELECT used_bytes FROM user_livery_quota_usage
+			WHERE user_id = $1 AND year_month = $2
+			FOR UPDATE
+		`, uid, ym).Scan(&lockedUsed); err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "锁定本月下载流量失败")
+			return
+		}
+		quota, qErr := service.ComputeUserLiveryQuota(ctx, tx, uid, isMod, dlNow)
+		if qErr != nil {
+			common.MobileError(c, http.StatusInternalServerError, "计算下载流量配额失败")
+			return
+		}
+		if !isMod && requiredBytes > 0 && quota.UsedBytes+requiredBytes > quota.LimitBytes {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error":          "本月下载流量不足",
+				"code":           "quota_exceeded",
+				"required_bytes": requiredBytes,
+				"quota":          quota,
+			})
+			return
+		}
+		if requiredBytes > 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE user_livery_quota_usage
+				SET used_bytes = used_bytes + $3, updated_at = now()
+				WHERE user_id = $1 AND year_month = $2
+			`, uid, ym, requiredBytes); err != nil {
+				common.MobileError(c, http.StatusInternalServerError, "扣减本月下载流量失败")
+				return
+			}
+			quota.UsedBytes += requiredBytes
+			if !quota.Unlimited {
+				quota.RemainingBytes = max(int64(0), quota.LimitBytes-quota.UsedBytes)
+			}
 		}
 
 		var insertedNew bool
@@ -792,22 +965,6 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			`, packID).Scan(&dlCount)
 		}
 
-		rows, err := tx.Query(ctx, `
-			SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
-			       i.paint_metallic, i.finish_matte, i.canonical_name,
-			       i.preview_key, i.blob_key, i.storage_backend, i.blob_sha256, i.blob_size,
-			       i.item_version, COALESCE(u.username, '')
-			FROM livery_items i
-			LEFT JOIN users u ON u.id = i.author_user_id
-			WHERE i.pack_id = $1
-			ORDER BY i.sort_order ASC, i.era ASC, i.team_id ASC, i.slot_type ASC
-		`, packID)
-		if err != nil {
-			common.MobileError(c, http.StatusInternalServerError, "读取涂装文件列表失败")
-			return
-		}
-		defer rows.Close()
-
 		type downloadItem struct {
 			ID             string `json:"id"`
 			Era            int16  `json:"era"`
@@ -825,51 +982,48 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			BlobSize       int    `json:"blob_size"`
 			ItemVersion    int64  `json:"item_version"`
 			AuthorUsername string `json:"author_username"`
+			Reused         bool   `json:"reused,omitempty"`
 		}
-		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
-		dlNow := time.Now()
-		items := make([]downloadItem, 0, 16)
-		for rows.Next() {
-			var iid uuid.UUID
-			var iEra, teamID, carDrvID, paintM, finishM int16
-			var slotType, canon, prevKey, blobKey, backend, sha, author string
-			var bSize int
-			var itemVer int64
-			if err := rows.Scan(
-				&iid, &iEra, &teamID, &slotType, &carDrvID,
-				&paintM, &finishM, &canon, &prevKey, &blobKey, &backend,
-				&sha, &bSize, &itemVer, &author,
-			); err != nil {
-				common.MobileError(c, http.StatusInternalServerError, "解析下载列表失败")
-				return
-			}
-			teamName := ""
-			if t, ok := constant.LookupLiveryTeam(teamID); ok {
-				teamName = t.TeamName
-			}
-			items = append(items, downloadItem{
-				ID:             iid.String(),
-				Era:            iEra,
-				TeamID:         teamID,
-				TeamName:       teamName,
-				SlotType:       slotType,
-				CarOrDriverID:  carDrvID,
-				PaintMetallic:  paintM,
-				FinishMatte:    finishM,
-				CanonicalName:  canon,
-				PreviewURL:     urlResolver.PreviewURL(prevKey, backend),
-				BlobURL:        fmt.Sprintf("/v1/liveries/blobs/%s/%d", iid.String(), itemVer),
-				CDNURL:         urlResolver.BlobCDNURL(blobKey, backend, dlNow),
-				BlobSHA256:     sha,
-				BlobSize:       bSize,
-				ItemVersion:    itemVer,
-				AuthorUsername: author,
-			})
-		}
-
 		if err := tx.Commit(ctx); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "提交下载计数失败")
 			return
+		}
+
+		// Resolve CDN/OSS config strictly AFTER committing and releasing the tx connection
+		// so >=MaxConns concurrent download requests can never self-deadlock the pgxpool.
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
+		items := make([]downloadItem, 0, len(rawItems))
+		for _, r := range rawItems {
+			teamName := ""
+			if t, ok := constant.LookupLiveryTeam(r.teamID); ok {
+				teamName = t.TeamName
+			}
+			_, isReused := haveSet[strings.ToLower(strings.TrimSpace(r.sha))]
+			blobURL := ""
+			cdnURL := ""
+			if !isReused {
+				blobURL = fmt.Sprintf("/v1/liveries/blobs/%s/%d", r.iid.String(), r.itemVer)
+				cdnURL = urlResolver.BlobCDNURL(r.blobKey, r.backend, dlNow)
+			}
+			items = append(items, downloadItem{
+				ID:             r.iid.String(),
+				Era:            r.era,
+				TeamID:         r.teamID,
+				TeamName:       teamName,
+				SlotType:       r.slotType,
+				CarOrDriverID:  r.carDrvID,
+				PaintMetallic:  r.paintM,
+				FinishMatte:    r.finishM,
+				CanonicalName:  r.canon,
+				PreviewURL:     urlResolver.PreviewURL(r.prevKey, r.backend),
+				BlobURL:        blobURL,
+				CDNURL:         cdnURL,
+				BlobSHA256:     r.sha,
+				BlobSize:       r.bSize,
+				ItemVersion:    r.itemVer,
+				AuthorUsername: r.author,
+				Reused:         isReused,
+			})
 		}
 
 		c.JSON(http.StatusOK, gin.H{
@@ -882,9 +1036,15 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			"cover_url":      urlResolver.PreviewURL(coverKey, coverBackend),
 			"bundle_version": bundleVer,
 			"download_count": dlCount,
+			"required_bytes": requiredBytes,
+			"quota":          quota,
 			"items":          items,
 		})
 	}
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 // MobileLiveryCheckUpdates handles POST /v1/liveries/downloads/check-updates.
@@ -1207,6 +1367,17 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 				common.MobileError(c, http.StatusBadRequest, "无效的草稿 ID")
 				return
 			}
+			var prevMetaRaw []byte
+			if qErr := pool.QueryRow(ctx, `
+				SELECT meta_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
+			`, subID, uid).Scan(&prevMetaRaw); qErr == nil {
+				var prevMeta model.SubmissionMeta
+				if json.Unmarshal(prevMetaRaw, &prevMeta) == nil && prevMeta.SkipProofRequirement &&
+					targetUUID == nil && meta.Category == "fictional" && meta.IsOriginal {
+					meta.SkipProofRequirement = true
+				}
+			}
+			metaRaw, _ = json.Marshal(meta)
 			tag, uErr := pool.Exec(ctx, `
 				UPDATE livery_submissions
 				SET action_type         = $3,
@@ -1427,14 +1598,16 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
 		`, subID, uid).Scan(&lockedStatus, &itemsRaw, &backupRaw); err != nil {
-			service.DeleteLiveryObject(ctx, pool, garage, previewKey)
-			service.DeleteLiveryObject(ctx, pool, garage, blobKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
 		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
-			service.DeleteLiveryObject(ctx, pool, garage, previewKey)
-			service.DeleteLiveryObject(ctx, pool, garage, blobKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
 			common.MobileError(c, http.StatusConflict, "当前状态不允许修改文件")
 			return
 		}
@@ -1460,14 +1633,16 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions SET items_json = $2, updated_at = now() WHERE id = $1
 		`, subID, updatedRaw); err != nil {
-			service.DeleteLiveryObject(ctx, pool, garage, previewKey)
-			service.DeleteLiveryObject(ctx, pool, garage, blobKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
 			common.MobileError(c, http.StatusInternalServerError, "更新槽位清单失败")
 			return
 		}
 		if err := tx.Commit(ctx); err != nil {
-			service.DeleteLiveryObject(ctx, pool, garage, previewKey)
-			service.DeleteLiveryObject(ctx, pool, garage, blobKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
+			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
 			common.MobileError(c, http.StatusInternalServerError, "提交文件事务失败")
 			return
 		}
@@ -1748,11 +1923,11 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 			_ = tx.QueryRow(ctx, `
 				SELECT EXISTS (
 					SELECT 1 FROM livery_submissions
-					WHERE target_pack_id = $1 AND status IN ('pending', 'claimed') AND id <> $2
+					WHERE target_pack_id = $1 AND status IN ('pending', 'claimed', 'publishing') AND id <> $2
 				)
 			`, *targetPackID, subID).Scan(&conflictExists)
 			if conflictExists {
-				common.MobileError(c, http.StatusConflict, "该涂装当前已有正在审核的更新请求，请等待当前更新审核完成后再提交")
+				common.MobileError(c, http.StatusConflict, "该涂装当前已有正在审核或上架中的更新请求，请等待完成后再提交")
 				return
 			}
 		}
@@ -1762,7 +1937,7 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 			common.MobileError(c, http.StatusBadRequest, valErr)
 			return
 		}
-		if targetPackID == nil && normalizedMeta.Category == "fictional" && normalizedMeta.IsOriginal && len(proofs) == 0 {
+		if targetPackID == nil && normalizedMeta.Category == "fictional" && normalizedMeta.IsOriginal && !normalizedMeta.SkipProofRequirement && len(proofs) == 0 {
 			common.MobileError(c, http.StatusBadRequest, "原创虚构涂装请至少上传 1 张工程文件截图作为原创证明")
 			return
 		}
@@ -2025,7 +2200,7 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 				*r.approvedBundleVer == *r.packBundleVer
 
 			isEditableOrActive := r.status == "draft" || r.status == "pending" || r.status == "claimed" || r.status == "rejected_editable"
-			allowPreviews := isEditableOrActive || isLatestVersion
+			allowPreviews := isEditableOrActive || isLatestVersion || r.status == "publishing"
 
 			var liveItems []livePackItemSnapshot
 			livePrevByKey := make(map[string]string)
@@ -2129,14 +2304,15 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 				revStr = &s
 			}
 			items = append(items, gin.H{
-				"id":                r.id.String(),
-				"action_type":       r.actionType,
-				"target_pack_id":    r.targetPackID,
-				"status":            r.status,
-				"meta":              r.meta,
-				"is_original":       effectiveIsOrig,
-				"is_latest_version": isLatestVersion,
-				"item_count":        len(r.staged),
+				"id":                     r.id.String(),
+				"action_type":            r.actionType,
+				"target_pack_id":         r.targetPackID,
+				"status":                 r.status,
+				"meta":                   r.meta,
+				"is_original":            effectiveIsOrig,
+				"is_latest_version":      isLatestVersion,
+				"skip_proof_requirement": r.meta.SkipProofRequirement,
+				"item_count":             len(r.staged),
 				"slots":             slotPreviews,
 				"preview_urls":      previewURLs,
 				"proofs":            proofsOut,
@@ -2349,21 +2525,24 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
 		`, subID, uid).Scan(&lockedStatus, &lockedProofsRaw); err != nil {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
 		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusConflict, "当前状态不允许上传证明截图")
 			return
 		}
 		proofs, _ := model.ParseProofImagesJSON(lockedProofsRaw)
 		if len(proofs) >= 6 {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusBadRequest, "最多上传 6 张原创作品证明截图")
 			return
 		}
@@ -2380,14 +2559,16 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions SET proof_images_json = $2, updated_at = now() WHERE id = $1
 		`, subID, updatedRaw); err != nil {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusInternalServerError, "保存证明截图失败")
 			return
 		}
 		if err := tx.Commit(ctx); err != nil {
-			service.DeleteLiveryObject(context.Background(), pool, garage, fullKey)
-			service.DeleteLiveryObject(context.Background(), pool, garage, thumbKey)
+			_ = tx.Rollback(ctx)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusInternalServerError, "提交证明截图事务失败")
 			return
 		}
@@ -3495,12 +3676,12 @@ func executeSubmissionDecision(
 		return http.StatusOK, "", gin.H{"status": "deleted_violation", "penalty_kind": req.PenaltyKind, "penalty_days": req.PenaltyDays}
 	}
 
-	// ── Approve & Promote staging objects into production storage ──
+	// ── Approve & Promote staging objects into production storage (Async 2-phase) ──
 	if (targetPackID == nil || actionType == "create_pack") && len(staged) == 0 {
 		return http.StatusBadRequest, "无可上架的涂装文件", nil
 	}
 
-	// Check canonical real pack conflict before promoting files.
+	// Check canonical real pack conflict before entering publishing state.
 	if (meta.Category == "real_regular" || meta.Category == "real_special") && meta.SeasonYear != nil && meta.Era != nil {
 		if exID, _, _, found, fErr := model.FindCanonicalRealPack(ctx, pool, meta.Category, *meta.SeasonYear, *meta.Era, meta.GPID); fErr == nil && found {
 			if targetPackID == nil || *targetPackID != exID {
@@ -3518,7 +3699,249 @@ func executeSubmissionDecision(
 			return http.StatusBadRequest, valErr, nil
 		}
 		meta = normalizedMeta
+	} else if targetPackID == nil || actionType == "create_pack" {
+		canonicalMeta, valErr := model.ValidateReadyForSubmit("create_pack", nil, meta, staged)
+		if valErr != "" {
+			return http.StatusBadRequest, valErr, nil
+		}
+		meta = canonicalMeta
 	}
+
+	liveryCfg, cfgErr := service.LoadLiveryStorageConfig(ctx, pool)
+	isR2Mode := cfgErr == nil && liveryCfg != nil && liveryCfg.Mode == service.LiveryStorageModeR2
+	if isR2Mode && liveryCfg.R2 == nil {
+		return http.StatusBadGateway, "已开启涂装 R2 存储模式但凭据未完整配置（Fail-Closed）", nil
+	}
+
+	if targetPackID != nil && actionType != "create_pack" {
+		var existingCategory string
+		var existingIsOriginal bool
+		var existingOwner uuid.UUID
+		if err := pool.QueryRow(ctx, `
+			SELECT category, owner_user_id, is_original
+			FROM livery_packs WHERE id = $1
+		`, *targetPackID).Scan(&existingCategory, &existingOwner, &existingIsOriginal); err != nil {
+			return http.StatusNotFound, "目标套装不存在", nil
+		}
+		if existingCategory == "fictional" && existingIsOriginal && existingOwner != submitterID {
+			return http.StatusForbidden, "无权更新他人原创虚构涂装", nil
+		}
+		if liveItems, lErr := loadLivePackItems(ctx, pool, *targetPackID); lErr == nil {
+			stagedSet := make(map[string]struct{}, len(staged))
+			for _, s := range staged {
+				stagedSet[s.SlotKey] = struct{}{}
+			}
+			delSet := make(map[string]struct{}, len(meta.DeletedSlotKeys))
+			for _, dk := range meta.DeletedSlotKeys {
+				if _, reup := stagedSet[dk]; !reup {
+					delSet[dk] = struct{}{}
+				}
+			}
+			kept := len(staged)
+			for _, li := range liveItems {
+				if _, reup := stagedSet[li.SlotKey]; reup {
+					continue
+				}
+				if _, del := delSet[li.SlotKey]; !del {
+					kept++
+				}
+			}
+			if kept <= 0 {
+				return http.StatusBadRequest, "改后套装至少需保留 1 个涂装槽位", nil
+			}
+		}
+	}
+
+	approveReason := strings.TrimSpace(req.Reason)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return http.StatusInternalServerError, "创建事务失败", nil
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE livery_submissions
+		SET action_type = $2,
+		    target_pack_id = $3,
+		    status = 'publishing',
+		    claimed_by = NULL,
+		    claim_expires_at = NULL,
+		    reviewed_by = $4,
+		    review_reason = $5,
+		    penalty_kind = 'none',
+		    penalty_days = 0,
+		    updated_at = now()
+		WHERE id = $1 AND status = $6
+	`, subID, actionType, targetPackID, reviewerUserID, approveReason, status)
+	if err != nil {
+		if isPgUniqueViolation(err, "uq_livery_submissions_one_active_update_per_pack") {
+			return http.StatusConflict, "目标涂装已有更新正在处理中，请稍后重试", nil
+		}
+		return http.StatusInternalServerError, "提交上架任务失败", nil
+	}
+	if tag.RowsAffected() == 0 {
+		return http.StatusConflict, "审核状态已变更，请刷新列表后重试", nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return http.StatusInternalServerError, "提交上架状态失败", nil
+	}
+
+	var targetCopy *uuid.UUID
+	if targetPackID != nil {
+		v := *targetPackID
+		targetCopy = &v
+	}
+	var reviewerCopy *uuid.UUID
+	if reviewerUserID != nil {
+		v := *reviewerUserID
+		reviewerCopy = &v
+	}
+	enqueueAsyncSubmissionPublish(pool, garage, asyncPublishJob{
+		subID:          subID,
+		submitterID:    submitterID,
+		actionType:     actionType,
+		targetPackID:   targetCopy,
+		meta:           meta,
+		staged:         staged,
+		proofs:         proofs,
+		reviewerUserID: reviewerCopy,
+		actorName:      actorName,
+		approveReason:  approveReason,
+	})
+
+	return http.StatusOK, "", gin.H{
+		"status":        "publishing",
+		"submission_id": subID.String(),
+	}
+}
+
+type asyncPublishJob struct {
+	subID          uuid.UUID
+	submitterID    uuid.UUID
+	actionType     string
+	targetPackID   *uuid.UUID
+	meta           model.SubmissionMeta
+	staged         []model.StagedSubmissionItem
+	proofs         []model.ProofImageItem
+	reviewerUserID *uuid.UUID
+	actorName      string
+	approveReason  string
+}
+
+var (
+	asyncPublishWg          sync.WaitGroup
+	asyncPublishDelayMu     sync.Mutex
+	asyncPublishRetryDelays = []time.Duration{0, 1 * time.Second, 3 * time.Second}
+	asyncPublishActiveCount atomic.Int64
+)
+
+// WaitAsyncLiveryPublishesForTest waits for all background submission publish jobs to finish.
+func WaitAsyncLiveryPublishesForTest() {
+	asyncPublishWg.Wait()
+}
+
+// SetAsyncPublishRetryDelaysForTest overrides background publish retry backoff delays in tests.
+func SetAsyncPublishRetryDelaysForTest(delays []time.Duration) func() {
+	asyncPublishDelayMu.Lock()
+	prev := append([]time.Duration(nil), asyncPublishRetryDelays...)
+	if len(delays) > 0 {
+		asyncPublishRetryDelays = append([]time.Duration(nil), delays...)
+	}
+	asyncPublishDelayMu.Unlock()
+	return func() {
+		asyncPublishDelayMu.Lock()
+		asyncPublishRetryDelays = prev
+		asyncPublishDelayMu.Unlock()
+	}
+}
+
+func getAsyncPublishRetryDelays() []time.Duration {
+	asyncPublishDelayMu.Lock()
+	defer asyncPublishDelayMu.Unlock()
+	return append([]time.Duration(nil), asyncPublishRetryDelays...)
+}
+
+func enqueueAsyncSubmissionPublish(pool *pgxpool.Pool, garage *service.GarageConfig, job asyncPublishJob) {
+	asyncPublishWg.Add(1)
+	asyncPublishActiveCount.Add(1)
+	go func() {
+		defer asyncPublishWg.Done()
+		defer asyncPublishActiveCount.Add(-1)
+		delays := getAsyncPublishRetryDelays()
+		var lastErr error
+		activeCount := max(1, asyncPublishActiveCount.Load())
+		attemptTimeout := 3 * time.Minute
+		if scaled := time.Duration(len(job.staged))*6*time.Second + time.Duration(activeCount)*45*time.Second + 90*time.Second; scaled > attemptTimeout {
+			attemptTimeout = scaled
+		}
+		if attemptTimeout > 12*time.Minute {
+			attemptTimeout = 12 * time.Minute
+		}
+		for attempt, wait := range delays {
+			if wait > 0 {
+				time.Sleep(wait)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+			lastErr = executeAsyncPublishAttempt(ctx, pool, garage, job)
+			cancel()
+			if lastErr == nil {
+				return
+			}
+			common.SysWarn("livery-publish", "submission=%s attempt=%d failed: %v", job.subID.String(), attempt+1, lastErr)
+		}
+
+		// All retries failed: roll submission back to pending so moderators can re-claim without orphaned R2/Garage state.
+		rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(rbCtx, `
+			UPDATE livery_submissions
+			SET status = 'pending',
+			    claimed_by = NULL,
+			    claim_expires_at = NULL,
+			    reviewed_by = NULL,
+			    review_reason = '',
+			    updated_at = now()
+			WHERE id = $1 AND status = 'publishing'
+		`, job.subID)
+		errText := ""
+		if lastErr != nil {
+			errText = lastErr.Error()
+		}
+		model.WriteAppLog(pool, "error", "livery", "approve_publish_failed", job.actorName,
+			fmt.Sprintf("后台异步上架涂装失败，已退回待审队列：%s（%s）", job.meta.Title, errText),
+			map[string]any{"submission_id": job.subID.String(), "error": errText})
+	}()
+}
+
+func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage *service.GarageConfig, job asyncPublishJob) error {
+	subID := job.subID
+	submitterID := job.submitterID
+	actionType := job.actionType
+	targetPackID := job.targetPackID
+	meta := job.meta
+	staged := job.staged
+	proofs := job.proofs
+
+	hbCtx, cancelHeartbeat := context.WithCancel(ctx)
+	defer cancelHeartbeat()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				uCtx, uCancel := context.WithTimeout(hbCtx, 5*time.Second)
+				_, _ = pool.Exec(uCtx, `
+					UPDATE livery_submissions SET updated_at = now()
+					WHERE id = $1 AND status = 'publishing'
+				`, subID)
+				uCancel()
+			}
+		}
+	}()
 
 	type promotedSlot struct {
 		staged        model.StagedSubmissionItem
@@ -3528,11 +3951,11 @@ func executeSubmissionDecision(
 		newBlobKey    string
 		newBackend    string
 	}
-
 	type keyBackendPair struct {
 		key     string
 		backend string
 	}
+
 	promoted := make([]promotedSlot, len(staged))
 	var createdMu sync.Mutex
 	var createdKeys []keyBackendPair
@@ -3549,7 +3972,7 @@ func executeSubmissionDecision(
 			return
 		}
 		var clWg sync.WaitGroup
-		sem := make(chan struct{}, 8)
+		sem := make(chan struct{}, min(8, len(toDelete)))
 		for _, k := range toDelete {
 			clWg.Add(1)
 			go func(item keyBackendPair) {
@@ -3562,7 +3985,6 @@ func executeSubmissionDecision(
 		clWg.Wait()
 	}
 
-	// Prefetch existing slot IDs/versions in one query when merging into an existing pack.
 	type existingItemMeta struct {
 		id  uuid.UUID
 		ver int64
@@ -3586,36 +4008,31 @@ func executeSubmissionDecision(
 		}
 	}
 
-	// Fail-closed R2 publish with overlapped EdgeOne Core Shield pre-warming:
-	// 16 workers read local Garage staging and push immutable keys directly to R2 (~8+ MiB/s),
-	// retain a bounded local Garage hot mirror for emergency ?proxy=1 fallback only, and immediately
-	// warm 1-2 Core Shield VIPs in parallel so players hit EO-Cache-Status: HIT at t=0s without touching VPS bandwidth.
 	liveryCfg, cfgErr := service.LoadLiveryStorageConfig(ctx, pool)
 	isR2Mode := cfgErr == nil && liveryCfg != nil && liveryCfg.Mode == service.LiveryStorageModeR2
 	if isR2Mode && liveryCfg.R2 == nil {
-		return http.StatusBadGateway, "已开启涂装 R2 存储模式但凭据未完整配置（Fail-Closed）", nil
+		return errors.New("已开启涂装 R2 存储模式但凭据未完整配置（Fail-Closed）")
 	}
 
-	// Copy staged previews + encrypted ALIV1 bytes concurrently to immutable production keys before entering PG commit lock.
+	var warmSummary service.WarmupGateSummary
+	warmedViaGate := false
 	if len(staged) > 0 {
-		var coreWarm *service.CoreShieldWarmSession
-		var cancelCoreWarm context.CancelFunc
+		var nationWarm *service.NationwidePublishWarmSession
+		var cancelWarm context.CancelFunc
 		if isR2Mode {
-			var coreWarmCtx context.Context
-			coreWarmCtx, cancelCoreWarm = context.WithTimeout(ctx, 35*time.Second)
-			defer cancelCoreWarm()
-			coreWarm = service.NewCoreShieldWarmSession(coreWarmCtx, liveryCfg, max(16, len(staged)*4))
+			var warmCtx context.Context
+			warmCtx, cancelWarm = context.WithCancel(ctx)
+			defer cancelWarm()
+			nationWarm = service.NewNationwidePublishWarmSession(warmCtx, liveryCfg)
 		}
 
 		promoCtx, cancelPromo := context.WithCancel(ctx)
 		defer cancelPromo()
 		var promoErrMu sync.Mutex
-		var promoHTTPStatus int
 		var promoErrMsg string
-		setPromoErr := func(status int, msg string) {
+		setPromoErr := func(msg string) {
 			promoErrMu.Lock()
 			if promoErrMsg == "" {
-				promoHTTPStatus = status
 				promoErrMsg = msg
 				cancelPromo()
 			}
@@ -3653,11 +4070,11 @@ func executeSubmissionDecision(
 				}()
 				readWg.Wait()
 				if pErr != nil {
-					setPromoErr(http.StatusBadGateway, "读取待审预览图失败: "+pErr.Error())
+					setPromoErr("读取待审预览图失败: " + pErr.Error())
 					return
 				}
 				if bErr != nil {
-					setPromoErr(http.StatusBadGateway, "读取待审密文容器失败: "+bErr.Error())
+					setPromoErr("读取待审密文容器失败: " + bErr.Error())
 					return
 				}
 
@@ -3684,8 +4101,8 @@ func executeSubmissionDecision(
 							if garage != nil && promoCtx.Err() == nil {
 								_ = garage.PutObject(promoCtx, pubPrevKey, prevBytes, "image/jpeg")
 							}
-							if coreWarm != nil {
-								coreWarm.Submit(pubPrevKey, 2)
+							if nationWarm != nil {
+								nationWarm.Submit(pubPrevKey)
 							}
 						}
 					}
@@ -3699,8 +4116,8 @@ func executeSubmissionDecision(
 							if garage != nil && promoCtx.Err() == nil {
 								_ = garage.PutObject(promoCtx, pubBlobKey, blobBytes, "application/octet-stream")
 							}
-							if coreWarm != nil {
-								coreWarm.Submit(pubBlobKey, 2)
+							if nationWarm != nil {
+								nationWarm.Submit(pubBlobKey)
 							}
 						}
 					}
@@ -3708,11 +4125,11 @@ func executeSubmissionDecision(
 				putWg.Wait()
 
 				if prevUpErr != nil {
-					setPromoErr(http.StatusBadGateway, prevUpErr.Error())
+					setPromoErr(prevUpErr.Error())
 					return
 				}
 				if blobUpErr != nil {
-					setPromoErr(http.StatusBadGateway, blobUpErr.Error())
+					setPromoErr(blobUpErr.Error())
 					return
 				}
 
@@ -3728,23 +4145,57 @@ func executeSubmissionDecision(
 		}
 		promoWg.Wait()
 		if promoErrMsg != "" {
-			if cancelCoreWarm != nil {
-				cancelCoreWarm()
+			if cancelWarm != nil {
+				cancelWarm()
 			}
-			coreWarm.CloseAndWait()
+			if nationWarm != nil {
+				nationWarm.Cancel()
+				_, _ = nationWarm.CloseAndWait()
+			}
 			cleanupCreated()
-			return promoHTTPStatus, promoErrMsg, nil
+			return errors.New(promoErrMsg)
 		}
-		// Drain remaining EdgeOne Core Shield pre-warm jobs before publishing DB visibility.
-		coreWarm.CloseAndWait()
+		if nationWarm != nil {
+			var warmErr error
+			warmSummary, warmErr = nationWarm.CloseAndWait()
+			if warmErr != nil {
+				common.SysWarn("cdn-warmup", "publish nationwide gate failed: sub=%s err=%v", subID.String(), warmErr)
+				cleanupCreated()
+				return warmErr
+			}
+			warmedViaGate = true
+			if len(warmSummary.FailedVIPs) > 0 {
+				common.SysWarn("cdn-warmup", "publish nationwide gate passed with tolerated node failures: sub=%s keys=%d vips=%d warmed=%d hit=%d failed=%d failed_vips=%v",
+					subID.String(), warmSummary.KeyCount, warmSummary.VIPCount, warmSummary.Warmed, warmSummary.HITCount, warmSummary.Failed, warmSummary.FailedVIPs)
+			} else {
+				common.SysInfo("cdn-warmup", "publish nationwide gate passed: sub=%s keys=%d vips=%d warmed=%d hit=%d failed=%d",
+					subID.String(), warmSummary.KeyCount, warmSummary.VIPCount, warmSummary.Warmed, warmSummary.HITCount, warmSummary.Failed)
+			}
+		}
 	}
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		cleanupCreated()
-		return http.StatusInternalServerError, "创建事务失败", nil
+		return fmt.Errorf("创建事务失败: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var cleanupNeeded bool
+	defer func() {
+		_ = tx.Rollback(ctx)
+		if cleanupNeeded {
+			cleanupCreated()
+		}
+	}()
+
+	var curSubStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM livery_submissions WHERE id = $1 FOR UPDATE`, subID).Scan(&curSubStatus); err != nil {
+		cleanupNeeded = true
+		return fmt.Errorf("提交单不存在: %w", err)
+	}
+	if curSubStatus != "publishing" {
+		cleanupNeeded = true
+		return nil
+	}
 
 	var packID uuid.UUID
 	var approvedBundleVer int64
@@ -3759,14 +4210,14 @@ func executeSubmissionDecision(
 	if targetPackID == nil || actionType == "create_pack" {
 		if len(promoted) == 0 {
 			cleanupCreated()
-			return http.StatusBadRequest, "无可上架的涂装文件", nil
+			return errors.New("无可上架的涂装文件")
 		}
 		packID, _ = uuid.NewV7()
 		first := promoted[0]
 		canonicalMeta, valErr := model.ValidateReadyForSubmit("create_pack", nil, meta, staged)
 		if valErr != "" {
 			cleanupCreated()
-			return http.StatusBadRequest, valErr, nil
+			return errors.New(valErr)
 		}
 		isOrigPack := canonicalMeta.Category == "fictional" && canonicalMeta.IsOriginal
 		if _, err := tx.Exec(ctx, `
@@ -3777,8 +4228,8 @@ func executeSubmissionDecision(
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, 1, $12)
 		`, packID, canonicalMeta.Category, canonicalMeta.PackKind, isOrigPack, canonicalMeta.Era, canonicalMeta.SeasonYear, canonicalMeta.GPID,
 			canonicalMeta.Title, canonicalMeta.Description, first.newPreviewKey, first.newBackend, submitterID); err != nil {
-			cleanupCreated()
-			return http.StatusConflict, "创建主套装冲突，请刷新审核队列重试: " + err.Error(), nil
+			cleanupNeeded = true
+			return fmt.Errorf("创建主套装失败: %w", err)
 		}
 		approvedBundleVer = 1
 		existingCoverKey = first.newPreviewKey
@@ -3792,16 +4243,15 @@ func executeSubmissionDecision(
 			SELECT category, title, owner_user_id, cover_key, cover_backend, is_original
 			FROM livery_packs WHERE id = $1 FOR UPDATE
 		`, packID).Scan(&existingCategory, &existingTitle, &existingOwner, &existingCoverKey, &existingCoverBackend, &existingIsOriginal); err != nil {
-			cleanupCreated()
-			return http.StatusNotFound, "目标套装不存在", nil
+			cleanupNeeded = true
+			return fmt.Errorf("目标套装不存在: %w", err)
 		}
 		coverKeyForWarm = existingCoverKey
 		if existingCategory == "fictional" && existingIsOriginal && existingOwner != submitterID {
-			cleanupCreated()
-			return http.StatusForbidden, "无权更新他人原创虚构涂装", nil
+			cleanupNeeded = true
+			return errors.New("无权更新他人原创虚构涂装")
 		}
 
-		// Delete slots explicitly removed during pack edit (unless replaced in promoted).
 		for _, delKey := range meta.DeletedSlotKeys {
 			if _, reup := stagedKeySet[delKey]; reup {
 				continue
@@ -3825,7 +4275,6 @@ func executeSubmissionDecision(
 			}
 		}
 
-		// Update finish flags on inherited untouched slots without overwriting their original author.
 		for _, fo := range meta.FlagOverrides {
 			if _, reup := stagedKeySet[fo.SlotKey]; reup {
 				continue
@@ -3881,8 +4330,8 @@ func executeSubmissionDecision(
 		`, p.itemID, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType, p.staged.CarOrDriverID,
 			p.staged.PaintMetallic, p.staged.FinishMatte, p.staged.CanonicalName, p.newPreviewKey, p.newBlobKey,
 			p.newBackend, p.staged.BlobSHA256, p.staged.BlobSize, p.newVersion, submitterID, p.staged.SortOrder); err != nil {
-			cleanupCreated()
-			return http.StatusInternalServerError, "写入涂装槽位失败: " + err.Error(), nil
+			cleanupNeeded = true
+			return fmt.Errorf("写入涂装槽位失败: %w", err)
 		}
 	}
 
@@ -3890,11 +4339,10 @@ func executeSubmissionDecision(
 		var remainingCount int
 		_ = tx.QueryRow(ctx, `SELECT COUNT(*) FROM livery_items WHERE pack_id = $1`, packID).Scan(&remainingCount)
 		if remainingCount == 0 {
-			cleanupCreated()
-			return http.StatusBadRequest, "改后套装至少需保留 1 个涂装槽位", nil
+			cleanupNeeded = true
+			return errors.New("改后套装至少需保留 1 个涂装槽位")
 		}
 
-		// Ensure pack cover_key points to a valid live item preview (especially if cover slot was deleted or replaced).
 		coverMissingOrDeleted := existingCoverKey == ""
 		if !coverMissingOrDeleted {
 			for _, ok := range oldKeysToDelete {
@@ -3947,14 +4395,10 @@ func executeSubmissionDecision(
 	}
 
 	if err := model.RebuildPackSearchTextTx(ctx, tx, packID); err != nil {
-		cleanupCreated()
-		return http.StatusInternalServerError, "更新检索引擎文本失败", nil
+		cleanupNeeded = true
+		return fmt.Errorf("更新检索引擎文本失败: %w", err)
 	}
 
-	approveReason := req.Reason
-	if approveReason == "" {
-		approveReason = "审核通过已上架"
-	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE livery_submissions
 		SET target_pack_id = $2,
@@ -3970,24 +4414,22 @@ func executeSubmissionDecision(
 		    reviewed_at = now(),
 		    updated_at = now()
 		WHERE id = $1
-	`, subID, packID, reviewerUserID, approveReason, approvedBundleVer); err != nil {
-		cleanupCreated()
-		return http.StatusInternalServerError, "更新审核状态失败", nil
+	`, subID, packID, job.reviewerUserID, job.approveReason, approvedBundleVer); err != nil {
+		cleanupNeeded = true
+		return fmt.Errorf("更新审核状态失败: %w", err)
 	}
 
 	expiredDraftKeys := expireAffectedDraftsTx(ctx, tx, &packID, meta.Category, meta.SeasonYear, meta.Era, meta.GPID, false)
 
-	_ = model.WriteAppLogTx(ctx, tx, "info", "livery", "approve_livery", actorName,
+	_ = model.WriteAppLogTx(ctx, tx, "info", "livery", "approve_livery", job.actorName,
 		fmt.Sprintf("审核通过上架涂装：%s (%d 件)", meta.Title, len(promoted)),
 		map[string]any{"submission_id": subID.String(), "pack_id": packID.String()})
 
 	if err := tx.Commit(ctx); err != nil {
-		cleanupCreated()
-		return http.StatusInternalServerError, "提交审核上架事务失败", nil
+		cleanupNeeded = true
+		return fmt.Errorf("提交审核上架事务失败: %w", err)
 	}
 
-	// Best-effort parallel cleanup: local Garage staging objects clean quickly (~20ms);
-	// any remote OSS/R2 deletions for replaced items run asynchronously so approval returns immediately.
 	var localCleanupTargets, remoteCleanupTargets []keyBackendPair
 	classifyCleanup := func(pair keyBackendPair) {
 		if pair.key == "" {
@@ -4035,13 +4477,21 @@ func executeSubmissionDecision(
 		go deleteBatch(remoteCleanupTargets)
 	}
 
-	var r2WarmKeys []string
-	for _, p := range promoted {
-		if p.newBackend == service.LiveryStorageModeR2 {
-			r2WarmKeys = append(r2WarmKeys, p.newPreviewKey, p.newBlobKey)
+	if warmedViaGate {
+		if len(warmSummary.RecoverableTargets) > 0 {
+			service.EnqueueLiveryPublishWarmupTargets(pool, warmSummary.RecoverableTargets)
+		}
+	} else {
+		var r2WarmKeys []string
+		for _, p := range promoted {
+			if p.newBackend == service.LiveryStorageModeR2 {
+				r2WarmKeys = append(r2WarmKeys, p.newPreviewKey, p.newBlobKey)
+			}
+		}
+		if len(r2WarmKeys) > 0 {
+			service.EnqueueLiveryPublishWarmupWithCover(pool, coverKeyForWarm, r2WarmKeys)
 		}
 	}
-	service.EnqueueLiveryPublishWarmupWithCover(pool, coverKeyForWarm, r2WarmKeys)
 	if isR2Mode && garage != nil {
 		go func() {
 			pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -4049,9 +4499,377 @@ func executeSubmissionDecision(
 			_ = service.PruneGarageHotMirrorIfNeeded(pCtx, pool, garage, service.DefaultMaxHotGarageMirrorBytes)
 		}()
 	}
+	return nil
+}
 
-	return http.StatusOK, "", gin.H{
-		"status":  "approved",
-		"pack_id": packID.String(),
+type packMetadataForWithdraw struct {
+	ID          uuid.UUID
+	Category    string
+	PackKind    string
+	IsOriginal  bool
+	Era         *int16
+	SeasonYear  *int16
+	GPID        *int
+	GPName      string
+	GPSlug      string
+	Title       string
+	Description string
+	CoverKey    string
+	OwnerUserID uuid.UUID
+}
+
+type stagedKeyCleanupPair struct {
+	key     string
+	backend string
+}
+
+// snapshotPackToDraftStaging copies all live pack items into new staging objects for a draft.
+func snapshotPackToDraftStaging(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	garage *service.GarageConfig,
+	pack packMetadataForWithdraw,
+	liveItems []livePackItemSnapshot,
+	skipProof bool,
+) (uuid.UUID, model.SubmissionMeta, []model.StagedSubmissionItem, []stagedKeyCleanupPair, error) {
+	newDraftID, _ := uuid.NewV7()
+	meta := model.SubmissionMeta{
+		Category:             pack.Category,
+		PackKind:             pack.PackKind,
+		Era:                  pack.Era,
+		SeasonYear:           pack.SeasonYear,
+		GPID:                 pack.GPID,
+		GPName:               pack.GPName,
+		GPSlug:               pack.GPSlug,
+		Title:                pack.Title,
+		Description:          pack.Description,
+		DescriptionProvided:  strings.TrimSpace(pack.Description) != "",
+		IsOriginal:           pack.Category == "fictional" && pack.IsOriginal,
+		SkipProofRequirement: skipProof,
+	}
+	staged := make([]model.StagedSubmissionItem, len(liveItems))
+	var createdMu sync.Mutex
+	var created []stagedKeyCleanupPair
+	recordCreated := func(key, backend string) {
+		createdMu.Lock()
+		created = append(created, stagedKeyCleanupPair{key: key, backend: backend})
+		createdMu.Unlock()
+	}
+	cleanupCreated := func() {
+		createdMu.Lock()
+		list := append([]stagedKeyCleanupPair(nil), created...)
+		createdMu.Unlock()
+		for _, p := range list {
+			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, p.key, p.backend)
+		}
+	}
+
+	copyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var errMu sync.Mutex
+	var firstErr error
+	setErr := func(e error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, min(8, max(1, len(liveItems))))
+	for idx, li := range liveItems {
+		wg.Add(1)
+		go func(i int, item livePackItemSnapshot) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-copyCtx.Done():
+				return
+			}
+			var prevBytes, blobBytes []byte
+			var pErr, bErr error
+			var rWg sync.WaitGroup
+			rWg.Add(2)
+			go func() {
+				defer rWg.Done()
+				prevBytes, _, pErr = service.GetLiveryObjectBytes(copyCtx, pool, garage, item.PreviewKey, item.StorageBackend)
+			}()
+			go func() {
+				defer rWg.Done()
+				blobBytes, _, bErr = service.GetLiveryObjectBytes(copyCtx, pool, garage, item.BlobKey, item.StorageBackend)
+			}()
+			rWg.Wait()
+			if pErr != nil {
+				setErr(fmt.Errorf("读取涂装预览图失败: %w", pErr))
+				return
+			}
+			if bErr != nil {
+				setErr(fmt.Errorf("读取涂装密文失败: %w", bErr))
+				return
+			}
+
+			nonceID, _ := uuid.NewV7()
+			slug := fmt.Sprintf("%d_%d_%s_%s", item.Era, item.TeamID, item.SlotType, nonceID.String())
+			stPrevKey := fmt.Sprintf("liveries/staging/%s/%s.jpg", newDraftID.String(), slug)
+			stBlobKey := fmt.Sprintf("liveries/staging/%s/%s.aliv", newDraftID.String(), slug)
+
+			var pBack, bBack string
+			var puErr, buErr error
+			var wWg sync.WaitGroup
+			wWg.Add(2)
+			go func() {
+				defer wWg.Done()
+				pBack, puErr = service.PutLiveryStagingObject(copyCtx, pool, garage, stPrevKey, prevBytes, "image/jpeg")
+				if puErr == nil {
+					recordCreated(stPrevKey, pBack)
+				}
+			}()
+			go func() {
+				defer wWg.Done()
+				bBack, buErr = service.PutLiveryStagingObject(copyCtx, pool, garage, stBlobKey, blobBytes, "application/octet-stream")
+				if buErr == nil {
+					recordCreated(stBlobKey, bBack)
+				}
+			}()
+			wWg.Wait()
+			if puErr != nil {
+				setErr(puErr)
+				return
+			}
+			if buErr != nil {
+				setErr(buErr)
+				return
+			}
+
+			staged[i] = model.StagedSubmissionItem{
+				SlotKey:        item.SlotKey,
+				Era:            item.Era,
+				TeamID:         item.TeamID,
+				SlotType:       item.SlotType,
+				CarOrDriverID:  item.CarOrDriverID,
+				PaintMetallic:  item.PaintMetallic,
+				FinishMatte:    item.FinishMatte,
+				CanonicalName:  item.CanonicalName,
+				PreviewKey:     stPrevKey,
+				BlobKey:        stBlobKey,
+				StorageBackend: pBack,
+				BlobSHA256:     item.BlobSHA256,
+				BlobSize:       item.BlobSize,
+				SortOrder:      i,
+			}
+		}(idx, li)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		cleanupCreated()
+		return uuid.Nil, meta, nil, nil, firstErr
+	}
+	model.SortStagedItems(staged)
+	return newDraftID, meta, staged, created, nil
+}
+
+// MobileLiveryAuthorWithdrawPack handles POST /v1/liveries/packs/:id/withdraw.
+// 原创虚构涂装作者从市场撤回下架：可选择彻底删除或保存完整副本至自己的草稿（免重传原创证明）。
+func MobileLiveryAuthorWithdrawPack(pool *pgxpool.Pool, garage *service.GarageConfig) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := c.Request.Context()
+		uid := middleware.MustMobileUID(c)
+		st, err := loadLiveryAccountState(ctx, pool, uid)
+		if err != nil {
+			common.MobileError(c, http.StatusUnauthorized, "用户不存在")
+			return
+		}
+		packID, err := uuid.Parse(c.Param("id"))
+		if err != nil {
+			common.MobileError(c, http.StatusBadRequest, "无效的涂装包 ID")
+			return
+		}
+		var req struct {
+			SaveToDraft bool `json:"save_to_draft"`
+		}
+		if c.Request.Body != nil {
+			if rawBody, rErr := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024)); rErr == nil && len(bytesTrimSpace(rawBody)) > 0 {
+				if err := json.Unmarshal(rawBody, &req); err != nil {
+					common.MobileError(c, http.StatusBadRequest, "请求参数无效")
+					return
+				}
+			}
+		}
+
+		releaseExpiredClaims(ctx, pool)
+
+		var pack packMetadataForWithdraw
+		pack.ID = packID
+		if err := pool.QueryRow(ctx, `
+			SELECT p.category, p.pack_kind, p.is_original, p.era, p.season_year, p.gp_id,
+			       COALESCE(g.gp_name, ''), COALESCE(g.gp_slug, ''), p.title, p.description, p.cover_key, p.owner_user_id
+			FROM livery_packs p
+			LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
+			WHERE p.id = $1
+		`, packID).Scan(
+			&pack.Category, &pack.PackKind, &pack.IsOriginal, &pack.Era, &pack.SeasonYear, &pack.GPID,
+			&pack.GPName, &pack.GPSlug, &pack.Title, &pack.Description, &pack.CoverKey, &pack.OwnerUserID,
+		); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				common.MobileError(c, http.StatusNotFound, "涂装不存在或已下架")
+				return
+			}
+			common.MobileError(c, http.StatusInternalServerError, "查询涂装信息失败")
+			return
+		}
+		if pack.Category != "fictional" || !pack.IsOriginal || pack.OwnerUserID != uid {
+			common.MobileError(c, http.StatusForbidden, "仅原创虚构涂装原作者可撤回下架")
+			return
+		}
+
+		var busyUpdate bool
+		_ = pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM livery_submissions
+				WHERE target_pack_id = $1 AND status IN ('claimed', 'publishing')
+			)
+		`, packID).Scan(&busyUpdate)
+		if busyUpdate {
+			common.MobileError(c, http.StatusConflict, "该涂装有更新正在审核或上架同步中，请稍后重试")
+			return
+		}
+
+		liveItems, err := loadLivePackItems(ctx, pool, packID)
+		if err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "读取涂装槽位失败")
+			return
+		}
+
+		var draftID uuid.UUID
+		var draftMeta model.SubmissionMeta
+		var draftStaged []model.StagedSubmissionItem
+		var draftStagingKeys []stagedKeyCleanupPair
+		if req.SaveToDraft && len(liveItems) > 0 {
+			draftID, draftMeta, draftStaged, draftStagingKeys, err = snapshotPackToDraftStaging(ctx, pool, garage, pack, liveItems, true)
+			if err != nil {
+				common.MobileError(c, http.StatusBadGateway, "保存到草稿失败: "+err.Error())
+				return
+			}
+		}
+		cleanupDraftStaging := func() {
+			for _, sk := range draftStagingKeys {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, sk.key, sk.backend)
+			}
+		}
+
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			cleanupDraftStaging()
+			common.MobileError(c, http.StatusInternalServerError, "创建事务失败")
+			return
+		}
+		defer func() {
+			_ = tx.Rollback(ctx)
+		}()
+
+		var lockedTitle, lockedCoverKey, lockedCoverBackend string
+		if err := tx.QueryRow(ctx, `
+			SELECT title, cover_key, cover_backend FROM livery_packs WHERE id = $1 FOR UPDATE
+		`, packID).Scan(&lockedTitle, &lockedCoverKey, &lockedCoverBackend); err != nil {
+			_ = tx.Rollback(ctx)
+			cleanupDraftStaging()
+			common.MobileError(c, http.StatusNotFound, "涂装不存在或已下架")
+			return
+		}
+
+		var busyInTx bool
+		_ = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM livery_submissions
+				WHERE target_pack_id = $1 AND status IN ('claimed', 'publishing')
+			)
+		`, packID).Scan(&busyInTx)
+		if busyInTx {
+			_ = tx.Rollback(ctx)
+			cleanupDraftStaging()
+			common.MobileError(c, http.StatusConflict, "该涂装有更新正在审核或上架同步中，请稍后重试")
+			return
+		}
+
+		var prodKeysToDelete []stagedKeyCleanupPair
+		if lockedCoverKey != "" {
+			prodKeysToDelete = append(prodKeysToDelete, stagedKeyCleanupPair{key: lockedCoverKey, backend: lockedCoverBackend})
+		}
+		iRows, _ := tx.Query(ctx, `SELECT preview_key, blob_key, storage_backend FROM livery_items WHERE pack_id = $1`, packID)
+		if iRows != nil {
+			for iRows.Next() {
+				var pk, bk, sb string
+				if iRows.Scan(&pk, &bk, &sb) == nil {
+					if pk != "" {
+						prodKeysToDelete = append(prodKeysToDelete, stagedKeyCleanupPair{key: pk, backend: sb})
+					}
+					if bk != "" {
+						prodKeysToDelete = append(prodKeysToDelete, stagedKeyCleanupPair{key: bk, backend: sb})
+					}
+				}
+			}
+			iRows.Close()
+		}
+
+		for _, expK := range expireAffectedDraftsTx(ctx, tx, &packID, "", nil, nil, nil, true) {
+			prodKeysToDelete = append(prodKeysToDelete, stagedKeyCleanupPair{key: expK, backend: "garage"})
+		}
+
+		_, _ = tx.Exec(ctx, `
+			UPDATE livery_submissions
+			SET status = 'withdrawn',
+			    review_reason = '作者已主动撤回下架',
+			    updated_at = now()
+			WHERE target_pack_id = $1 AND status = 'approved'
+		`, packID)
+
+		if _, err := tx.Exec(ctx, `DELETE FROM livery_packs WHERE id = $1`, packID); err != nil {
+			_ = tx.Rollback(ctx)
+			cleanupDraftStaging()
+			common.MobileError(c, http.StatusInternalServerError, "下架涂装失败")
+			return
+		}
+
+		if draftID != uuid.Nil {
+			metaRaw, _ := json.Marshal(draftMeta)
+			itemsRaw, _ := json.Marshal(draftStaged)
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO livery_submissions (
+					id, submitter_id, action_type, target_pack_id, base_bundle_version,
+					status, meta_json, items_json, proof_images_json
+				) VALUES ($1, $2, 'create_pack', NULL, NULL, 'draft', $3, $4, '[]'::jsonb)
+			`, draftID, uid, metaRaw, itemsRaw); err != nil {
+				_ = tx.Rollback(ctx)
+				cleanupDraftStaging()
+				common.MobileError(c, http.StatusInternalServerError, "保存撤回草稿记录失败")
+				return
+			}
+		}
+
+		_ = model.WriteAppLogTx(ctx, tx, "info", "livery", "author_withdraw_pack", st.Username,
+			fmt.Sprintf("作者主动撤回下架原创涂装[%s]（存草稿=%v）", lockedTitle, draftID != uuid.Nil),
+			map[string]any{"pack_id": packID.String(), "save_to_draft": draftID != uuid.Nil})
+
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Rollback(ctx)
+			cleanupDraftStaging()
+			common.MobileError(c, http.StatusInternalServerError, "提交撤回下架失败")
+			return
+		}
+
+		go func() {
+			for _, k := range prodKeysToDelete {
+				service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, k.key, k.backend)
+			}
+		}()
+
+		resp := gin.H{"withdrawn": true}
+		if draftID != uuid.Nil {
+			resp["draft_submission_id"] = draftID.String()
+		}
+		c.JSON(http.StatusOK, resp)
 	}
 }

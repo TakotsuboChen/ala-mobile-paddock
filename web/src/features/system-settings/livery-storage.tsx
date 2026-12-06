@@ -72,6 +72,9 @@ interface LiveryStorageConfigData {
   livery_cdn_auth_param: string
   livery_cdn_auth_ttl: number
   livery_cdn_auto_warm: boolean
+  livery_monthly_base_quota_mb: number
+  livery_contrib_bonus_mb: number
+  livery_sponsor_bonus_mb_per_yuan: number
   stats: LiveryR2Stats
 }
 
@@ -243,6 +246,9 @@ export function SettingsLiveryStoragePage() {
   const [authParamDraft, setAuthParamDraft] = useState<string | null>(null)
   const [authTTLDraft, setAuthTTLDraft] = useState<string | null>(null)
   const [autoWarmDraft, setAutoWarmDraft] = useState<boolean | null>(null)
+  const [baseQuotaMbDraft, setBaseQuotaMbDraft] = useState<string | null>(null)
+  const [contribBonusMbDraft, setContribBonusMbDraft] = useState<string | null>(null)
+  const [sponsorBonusMbDraft, setSponsorBonusMbDraft] = useState<string | null>(null)
   const [testReport, setTestReport] = useState<R2SelfTestReport | null>(null)
   const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false)
 
@@ -292,6 +298,9 @@ export function SettingsLiveryStoragePage() {
   const authType = authTypeDraft ?? data?.livery_cdn_auth_type ?? 'none'
   const authParam = authParamDraft ?? data?.livery_cdn_auth_param ?? ''
   const authTTLStr = authTTLDraft ?? String(data?.livery_cdn_auth_ttl ?? 600)
+  const baseQuotaMbStr = baseQuotaMbDraft ?? String(data?.livery_monthly_base_quota_mb ?? 200)
+  const contribBonusMbStr = contribBonusMbDraft ?? String(data?.livery_contrib_bonus_mb ?? 20)
+  const sponsorBonusMbStr = sponsorBonusMbDraft ?? String(data?.livery_sponsor_bonus_mb_per_yuan ?? 20)
 
   const hasUnsaved =
     modeDraft !== null ||
@@ -307,11 +316,17 @@ export function SettingsLiveryStoragePage() {
     authKey !== '' ||
     clearAuthKey ||
     authParamDraft !== null ||
-    authTTLDraft !== null
+    authTTLDraft !== null ||
+    baseQuotaMbDraft !== null ||
+    contribBonusMbDraft !== null ||
+    sponsorBonusMbDraft !== null
 
   const saveMutation = useMutation({
     mutationFn: async () => {
       const ttlParsed = Number.parseInt(authTTLStr.trim(), 10)
+      const baseQuotaParsed = Number.parseInt(baseQuotaMbStr.trim(), 10)
+      const contribParsed = Number.parseInt(contribBonusMbStr.trim(), 10)
+      const sponsorParsed = Number.parseInt(sponsorBonusMbStr.trim(), 10)
       await api.put('/api/paddock/settings/livery-storage', {
         livery_storage_mode: mode,
         livery_r2_endpoint: endpoint,
@@ -327,6 +342,9 @@ export function SettingsLiveryStoragePage() {
         clear_cdn_auth_key: clearAuthKey,
         livery_cdn_auth_param: authParam,
         livery_cdn_auth_ttl: Number.isFinite(ttlParsed) ? ttlParsed : 600,
+        livery_monthly_base_quota_mb: Number.isFinite(baseQuotaParsed) ? baseQuotaParsed : 200,
+        livery_contrib_bonus_mb: Number.isFinite(contribParsed) ? contribParsed : 20,
+        livery_sponsor_bonus_mb_per_yuan: Number.isFinite(sponsorParsed) ? sponsorParsed : 20,
       })
     },
     onSuccess: () => {
@@ -345,6 +363,9 @@ export function SettingsLiveryStoragePage() {
       setClearAuthKey(false)
       setAuthParamDraft(null)
       setAuthTTLDraft(null)
+      setBaseQuotaMbDraft(null)
+      setContribBonusMbDraft(null)
+      setSponsorBonusMbDraft(null)
       void queryClient.invalidateQueries({ queryKey: ['settings-livery-storage'] })
     },
   })
@@ -651,6 +672,47 @@ export function SettingsLiveryStoragePage() {
                   </div>
                 </div>
                 <Switch checked={autoWarm} onCheckedChange={setAutoWarmDraft} />
+              </div>
+
+              <div className='space-y-3 rounded-lg border p-3'>
+                <div>
+                  <div className='text-sm font-medium'>下载流量配额与提额规则（每月 1 日 00:00 CST 自动刷新）</div>
+                  <div className='text-muted-foreground text-xs'>
+                    审核员自动享无限下载流量；普通用户按基础配额 + 每次含文件过审涂装贡献 + 赞助永久加成计算月度上限。
+                  </div>
+                </div>
+                <div className='grid gap-4 sm:grid-cols-3'>
+                  <div className='space-y-1.5'>
+                    <Label>每月基础流量（MB）</Label>
+                    <Input
+                      type='number'
+                      min={1}
+                      max={102400}
+                      value={baseQuotaMbStr}
+                      onChange={(e) => setBaseQuotaMbDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label>每次贡献涂装加成（MB/月）</Label>
+                    <Input
+                      type='number'
+                      min={0}
+                      max={10240}
+                      value={contribBonusMbStr}
+                      onChange={(e) => setContribBonusMbDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label>每赞助 1 元加成（MB/月）</Label>
+                    <Input
+                      type='number'
+                      min={0}
+                      max={10240}
+                      value={sponsorBonusMbStr}
+                      onChange={(e) => setSponsorBonusMbDraft(e.target.value)}
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className='flex flex-wrap items-center gap-2 pt-2'>

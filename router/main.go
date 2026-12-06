@@ -94,11 +94,15 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 
 			// 涂装系统移动端接口
 			authed.GET("/liveries/catalog", controller.MobileLiveryCatalog(pool))
+			authed.GET("/liveries/quota", controller.MobileLiveryQuotaGet(pool))
 			authed.GET("/liveries/market", controller.MobileLiveryMarket(pool))
 			authed.GET("/liveries/packs/:id", controller.MobileLiveryPackDetail(pool))
 			authed.POST("/liveries/packs/:id/download", controller.MobileLiveryPackDownload(pool))
+			authed.POST("/liveries/packs/:id/withdraw", controller.MobileLiveryAuthorWithdrawPack(pool, garage))
 			authed.POST("/liveries/packs/:id/feedback", controller.MobileLiveryPackFeedbackPost(pool))
 			authed.GET("/liveries/my/feedbacks", controller.MobileLiveryMyFeedbacks(pool))
+			authed.POST("/liveries/sponsor-proofs", controller.MobileLiverySponsorProofSubmit(pool, garage))
+			authed.GET("/liveries/feedbacks/:id/proofs/:proof_id", controller.MobileLiveryFeedbackProofGet(pool, garage))
 			authed.GET("/liveries/match-real", controller.MobileLiveryMatchReal(pool))
 			authed.POST("/liveries/downloads/check-updates", controller.MobileLiveryCheckUpdates(pool))
 			authed.GET("/liveries/blobs/:item_id/:version", controller.MobileLiveryBlobGet(pool, garage))
@@ -129,6 +133,8 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			authed.POST("/liveries/mod/packs/:id/feedback-author", controller.MobileLiveryModPackFeedbackAuthor(pool))
 			authed.POST("/liveries/mod/packs/:id/ruling", controller.MobileLiveryModPackRuling(pool, garage))
 			authed.GET("/liveries/mod/feedbacks", controller.MobileLiveryModFeedbacks(pool))
+			authed.POST("/liveries/mod/feedbacks/:id/claim", controller.MobileLiveryModFeedbackClaim(pool))
+			authed.POST("/liveries/mod/feedbacks/:id/unclaim", controller.MobileLiveryModFeedbackUnclaim(pool))
 			authed.POST("/liveries/mod/feedbacks/:id/handle", controller.MobileLiveryModFeedbackHandle(pool, garage))
 		}
 	}
@@ -235,6 +241,7 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 				paddock.GET("/liveries/submissions/:id/proofs/:proof_id", controller.ApiAdminLiverySubmissionProof(pool, garage))
 				paddock.POST("/liveries/submissions/:id/decide", controller.ApiAdminLiverySubmissionDecide(pool, garage))
 				paddock.GET("/liveries/feedbacks", controller.ApiAdminLiveryFeedbacksList(pool))
+				paddock.GET("/liveries/feedbacks/:id/proofs/:proof_id", controller.ApiAdminLiveryFeedbackProofGet(pool, garage))
 				paddock.POST("/liveries/feedbacks/:id/handle", controller.ApiAdminLiveryFeedbackHandle(pool, garage))
 				paddock.GET("/liveries/catalog", controller.ApiAdminLiveryCatalogList(pool))
 				paddock.POST("/liveries/catalog", controller.ApiAdminLiveryCatalogCreate(pool))
