@@ -8,9 +8,16 @@
 - 每次发布打 git tag `v<semver>`，Docker 镜像 tag `paddock-api:<semver>`。
 - 早期开发（2026-08-31 ~ 09-04）以「服务端 v1~v39」部署序号口头记录进度，**1.0.0 ≈ 线上 v39 水位**。历史文档中残留的 vNN 记法均指当时的部署批次或方案定案序号，与语义化版本无映射关系。
 
-## [Unreleased] - 2026-12-06（随 2.0.0 上线补丁，保持版本号 2.0.0）
+## [Unreleased] - 2026-12-10（随 2.0.0 上线补丁 `liveries20`，保持版本号 2.0.0）
 
-### Added
+### Added & Changed
+- **涂装系统 v5：互斥编辑锁、JPG 原生编码、作者反馈闭环、累计下载与现实双时代标题后缀**（`0027_livery_v5_locks_and_notes.sql`、`0028_livery_real_era_suffix.sql`、`constant/livery.go`、`model/livery.go`、`service/livery_png.go`、`router/main.go`、`controller/{livery_locks,livery_draft_helpers,mobile_liveries,livery_feedbacks,admin_liveries,livery_v5_integration_test}.go`）：
+  - **全流程编辑会话锁与审核态互斥**：新增 `/v1/liveries/locks/{acquire,release}`（90s TTL）与 `uq_livery_submissions_active_lock_key`，锁定从进入分类/编辑到提交审核出结果的并发提交/编辑冲突；新增 `livery_packs.last_update_note` 透传最近更新说明至 `/v1/liveries/downloads/check-updates` 与详情页。
+  - **审核直连反馈与裁决闭环**：审核向作者直发 `source = 'moderator'` 反馈时置空 `handle_note`、路由至作者处理通道不再混入普通反馈中心提交列表并正常接收作者回复；新增「仅撤回下架（回退至 `mod_removed` 且 `skip_proof_requirement = true`）」与必填原因校验；放开下载计数 `download_count` 按总下载/更新次数累计。
+  - **JPG 原生支持与双时代后缀自动联动**：支持 PNG/JPG 原生入库密封 `ALIV1`；新增 `model.SyncCanonicalRealEraTitlesTx` 及 `0028` 数据回填迁移，当同年份/大奖赛同时存在地面效应与主动空力两套官方实车涂装时自动补充 `（地效）` / `（空力）` 后缀并在撤回删除后还原。
+
+### 2026-12-06（`liveries19`，保持版本号 2.0.0）
+
 - **涂装系统 v4：下载流量配额、赞助证明提额、异步全网缓存上架与撤回裁决体系**（`0026_livery_v4_quota_async_claims.sql`、`service/{livery_quota,cdn_warmup,livery_crypto}.go`、`controller/{mobile_liveries,livery_feedbacks,admin_livery_storage,livery_v4_integration_test,livery_highload_stress_test}.go`、`web/src/features/{liveries/admin-liveries-page,system-settings/livery-storage}.tsx`）：
   - **月度下载流量配额与赞助永久提额**：默认 200 MB/月基础流量 + 每过审含文件涂装贡献 +20 MB/月 + 每赞助 1 元 +20 MB/月永久加成（精确到分四舍五入），按北京时间每月 1 日 00:00 重置，审核员无限流量；新增 `/v1/liveries/quota`、`/v1/liveries/sponsor-proofs`、`/v1/liveries/feedbacks/:id/proofs/:proof_id` 与管理端可调规则（`livery_monthly_base_quota_mb` / `livery_contrib_bonus_mb` / `livery_sponsor_bonus_mb_per_yuan`）。
   - **异步 `publishing` 全网 25-VIP 缓存闸门**：审批通过先进入 `publishing`（「审核通过，正在缓存」，市场隐藏）并后台运行 R2 PUT + `NationwidePublishWarmSession`（Stage 1 健康节点 L2 种子故障转移 → Stage 2 封面/预览优先队列以 10 worker / 80ms 节奏推完全国 ~25 个三网单播 VIP + `deadVIPStrikeThreshold=3` 死节点熔断 + `EnqueueLiveryPublishWarmupTargets` 异步补温）完毕后方切换 `'approved'` 上架。
