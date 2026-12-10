@@ -107,6 +107,8 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			authed.POST("/liveries/downloads/check-updates", controller.MobileLiveryCheckUpdates(pool))
 			authed.GET("/liveries/blobs/:item_id/:version", controller.MobileLiveryBlobGet(pool, garage))
 
+			authed.POST("/liveries/locks/acquire", controller.MobileLiveryLockAcquire(pool))
+			authed.POST("/liveries/locks/release", controller.MobileLiveryLockRelease(pool))
 			authed.POST("/liveries/submissions", controller.MobileLiveryCreateOrUpdateDraft(pool, garage))
 			authed.POST("/liveries/submissions/:id/begin-edit", controller.MobileLiveryBeginDraftEdit(pool, garage))
 			authed.POST("/liveries/submissions/:id/commit-edit", controller.MobileLiveryCommitDraftEdit(pool, garage))

@@ -266,8 +266,27 @@ func MobileLiveryModPackFeedbackAuthor(pool *pgxpool.Pool) gin.HandlerFunc {
 			common.MobileError(c, http.StatusInternalServerError, "查询涂装信息失败")
 			return
 		}
+
+		targetAuthorID := ownerID
 		if packCat != "fictional" || !isOrig {
-			common.MobileError(c, http.StatusBadRequest, "仅原创虚构涂装支持向作者发送反馈")
+			var distinctAuthors []uuid.UUID
+			if aRows, aErr := pool.Query(ctx, `SELECT DISTINCT author_user_id FROM livery_items WHERE pack_id = $1`, packID); aErr == nil {
+				for aRows.Next() {
+					var aid uuid.UUID
+					if aRows.Scan(&aid) == nil {
+						distinctAuthors = append(distinctAuthors, aid)
+					}
+				}
+				aRows.Close()
+			}
+			if len(distinctAuthors) != 1 {
+				common.MobileError(c, http.StatusBadRequest, "仅原创涂装或单一贡献者涂装支持向作者发送反馈")
+				return
+			}
+			targetAuthorID = distinctAuthors[0]
+		}
+		if targetAuthorID == uid {
+			common.MobileError(c, http.StatusBadRequest, "不能向自己发送作者反馈")
 			return
 		}
 
@@ -276,15 +295,15 @@ func MobileLiveryModPackFeedbackAuthor(pool *pgxpool.Pool) gin.HandlerFunc {
 			INSERT INTO livery_feedbacks (
 				id, pack_id, pack_title, reporter_id, content, status,
 				source, pack_is_original, author_id, handled_by, handle_note, handled_at
-			) VALUES ($1, $2, $3, $4, $5, 'forwarded_to_author', 'moderator', TRUE, $6, $4, $5, now())
-		`, fbID, packID, packTitle, uid, content, ownerID); err != nil {
+			) VALUES ($1, $2, $3, $4, $5, 'forwarded_to_author', 'moderator', $6, $7, $4, '', now())
+		`, fbID, packID, packTitle, uid, content, packCat == "fictional" && isOrig, targetAuthorID); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "发送给作者失败")
 			return
 		}
 
 		model.WriteAppLog(pool, "info", "livery", "mod_feedback_author", st.Username,
-			fmt.Sprintf("审核员向原创作者反馈涂装[%s]：%s", packTitle, content),
-			map[string]any{"feedback_id": fbID.String(), "pack_id": packID.String(), "author_id": ownerID.String()})
+			fmt.Sprintf("审核员向作者反馈涂装[%s]：%s", packTitle, content),
+			map[string]any{"feedback_id": fbID.String(), "pack_id": packID.String(), "author_id": targetAuthorID.String()})
 
 		c.JSON(http.StatusOK, gin.H{
 			"id":     fbID.String(),
@@ -356,6 +375,10 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 				return
 			}
 		} else {
+			if reason == "" {
+				common.MobileError(c, http.StatusBadRequest, "撤回下架必须填写具体原因")
+				return
+			}
 			pKind = "none"
 		}
 
@@ -434,6 +457,7 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 		var draftMeta model.SubmissionMeta
 		var draftStaged []model.StagedSubmissionItem
 		var draftStagingKeys []stagedKeyCleanupPair
+		var origReturnSnapID uuid.UUID
 		if action == "withdraw" && req.SaveToDraft {
 			liveItems, lErr := loadLivePackItems(ctx, pool, packID)
 			if lErr != nil {
@@ -444,6 +468,19 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 				draftID, draftMeta, draftStaged, draftStagingKeys, err = snapshotPackToDraftStaging(ctx, pool, garage, pack, liveItems, false)
 				if err != nil {
 					common.MobileError(c, http.StatusBadGateway, "保存到草稿失败: "+err.Error())
+					return
+				}
+			}
+		} else if action == "withdraw" && isOrig {
+			liveItems, lErr := loadLivePackItems(ctx, pool, packID)
+			if lErr != nil {
+				common.MobileError(c, http.StatusInternalServerError, "读取涂装槽位失败")
+				return
+			}
+			if len(liveItems) > 0 {
+				origReturnSnapID, draftMeta, draftStaged, draftStagingKeys, err = snapshotPackToDraftStaging(ctx, pool, garage, pack, liveItems, true)
+				if err != nil {
+					common.MobileError(c, http.StatusBadGateway, "保存作者重编辑副本失败: "+err.Error())
 					return
 				}
 			}
@@ -507,13 +544,19 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 			tag, _ := tx.Exec(ctx, `
 				UPDATE livery_submissions
 				SET status = 'deleted_violation',
+				    lock_key = NULL,
 				    review_reason = $3,
 				    penalty_kind = $4,
 				    penalty_days = $5,
 				    reviewed_by = $6,
 				    reviewed_at = now(),
 				    updated_at = now()
-				WHERE target_pack_id = $1 AND submitter_id = $2 AND status = 'approved'
+				WHERE id = (
+					SELECT id FROM livery_submissions
+					WHERE target_pack_id = $1 AND submitter_id = $2 AND status = 'approved'
+					ORDER BY reviewed_at DESC NULLS LAST, updated_at DESC
+					LIMIT 1
+				)
 			`, packID, *targetUserID, reason, pKind, pDays, uid)
 			if tag.RowsAffected() == 0 {
 				noticeID, _ := uuid.NewV7()
@@ -538,38 +581,79 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 			}
 		} else {
 			effReason := reason
-			if effReason == "" {
-				effReason = "审核员已撤回下架"
-			}
-			tag, _ := tx.Exec(ctx, `
-				UPDATE livery_submissions
-				SET status = 'mod_removed',
-				    review_reason = $2,
-				    reviewed_by = $3,
-				    reviewed_at = now(),
-				    updated_at = now()
-				WHERE target_pack_id = $1 AND status = 'approved'
-			`, packID, effReason, uid)
-			if tag.RowsAffected() == 0 && targetUserID != nil {
-				noticeID, _ := uuid.NewV7()
-				metaRaw, _ := json.Marshal(model.SubmissionMeta{
-					Category:   pack.Category,
-					PackKind:   pack.PackKind,
-					Era:        pack.Era,
-					SeasonYear: pack.SeasonYear,
-					GPID:       pack.GPID,
-					GPName:     pack.GPName,
-					GPSlug:     pack.GPSlug,
-					Title:      title,
-					IsOriginal: isOrig,
-				})
-				_, _ = tx.Exec(ctx, `
-					INSERT INTO livery_submissions (
-						id, submitter_id, action_type, target_pack_id, status,
-						meta_json, items_json, proof_images_json,
-						reviewed_by, review_reason, penalty_kind, penalty_days, reviewed_at
-					) VALUES ($1, $2, 'create_pack', NULL, 'mod_removed', $3, '[]'::jsonb, '[]'::jsonb, $4, $5, 'none', 0, now())
-				`, noticeID, *targetUserID, metaRaw, uid, effReason)
+			if isOrig && origReturnSnapID != uuid.Nil {
+				metaRaw, _ := json.Marshal(draftMeta)
+				itemsRaw, _ := json.Marshal(draftStaged)
+				tag, _ := tx.Exec(ctx, `
+					UPDATE livery_submissions
+					SET action_type = 'create_pack',
+					    target_pack_id = NULL,
+					    base_bundle_version = NULL,
+					    status = 'mod_removed',
+					    lock_key = NULL,
+					    meta_json = $3,
+					    items_json = $4,
+					    proof_images_json = '[]'::jsonb,
+					    draft_backup_json = NULL,
+					    review_reason = $5,
+					    penalty_kind = 'none',
+					    penalty_days = 0,
+					    reviewed_by = $6,
+					    reviewed_at = now(),
+					    updated_at = now()
+					WHERE id = (
+						SELECT id FROM livery_submissions
+						WHERE target_pack_id = $1 AND submitter_id = $2 AND status = 'approved'
+						ORDER BY reviewed_at DESC NULLS LAST, updated_at DESC
+						LIMIT 1
+					)
+				`, packID, pack.OwnerUserID, metaRaw, itemsRaw, effReason, uid)
+				if tag.RowsAffected() == 0 {
+					_, _ = tx.Exec(ctx, `
+						INSERT INTO livery_submissions (
+							id, submitter_id, action_type, target_pack_id, base_bundle_version, status,
+							meta_json, items_json, proof_images_json,
+							reviewed_by, review_reason, penalty_kind, penalty_days, reviewed_at
+						) VALUES ($1, $2, 'create_pack', NULL, NULL, 'mod_removed', $3, $4, '[]'::jsonb, $5, $6, 'none', 0, now())
+					`, origReturnSnapID, pack.OwnerUserID, metaRaw, itemsRaw, uid, effReason)
+				}
+			} else {
+				tag, _ := tx.Exec(ctx, `
+					UPDATE livery_submissions
+					SET status = 'mod_removed',
+					    lock_key = NULL,
+					    review_reason = $2,
+					    reviewed_by = $3,
+					    reviewed_at = now(),
+					    updated_at = now()
+					WHERE id = (
+						SELECT id FROM livery_submissions
+						WHERE target_pack_id = $1 AND status = 'approved'
+						ORDER BY reviewed_at DESC NULLS LAST, updated_at DESC
+						LIMIT 1
+					)
+				`, packID, effReason, uid)
+				if tag.RowsAffected() == 0 && targetUserID != nil {
+					noticeID, _ := uuid.NewV7()
+					metaRaw, _ := json.Marshal(model.SubmissionMeta{
+						Category:   pack.Category,
+						PackKind:   pack.PackKind,
+						Era:        pack.Era,
+						SeasonYear: pack.SeasonYear,
+						GPID:       pack.GPID,
+						GPName:     pack.GPName,
+						GPSlug:     pack.GPSlug,
+						Title:      title,
+						IsOriginal: isOrig,
+					})
+					_, _ = tx.Exec(ctx, `
+						INSERT INTO livery_submissions (
+							id, submitter_id, action_type, target_pack_id, status,
+							meta_json, items_json, proof_images_json,
+							reviewed_by, review_reason, penalty_kind, penalty_days, reviewed_at
+						) VALUES ($1, $2, 'create_pack', NULL, 'mod_removed', $3, '[]'::jsonb, '[]'::jsonb, $4, $5, 'none', 0, now())
+					`, noticeID, *targetUserID, metaRaw, uid, effReason)
+				}
 			}
 		}
 
@@ -578,6 +662,7 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 			common.MobileError(c, http.StatusInternalServerError, "下架涂装失败")
 			return
 		}
+		_ = model.SyncCanonicalRealEraTitlesTx(ctx, tx, pack.Category, pack.SeasonYear, pack.GPName, pack.GPID)
 
 		if draftID != uuid.Nil {
 			metaRaw, _ := json.Marshal(draftMeta)
@@ -637,7 +722,8 @@ func MobileLiveryMyFeedbacks(pool *pgxpool.Pool) gin.HandlerFunc {
 		rows, err := pool.Query(ctx, `
 			SELECT f.id, f.feedback_type, f.pack_id, COALESCE(NULLIF(p.title, ''), f.pack_title),
 			       f.source, f.pack_is_original, f.content, f.status,
-			       f.handle_note, COALESCE(hu.username, ''),
+			       CASE WHEN f.source = 'moderator' AND f.handle_note = f.content THEN '' ELSE f.handle_note END,
+			       COALESCE(hu.username, ''),
 			       f.author_reply, f.author_handled_at,
 			       f.penalty_kind, f.penalty_days,
 			       f.proof_images_json, f.sponsor_amount_cents, f.granted_bonus_bytes,
@@ -645,7 +731,7 @@ func MobileLiveryMyFeedbacks(pool *pgxpool.Pool) gin.HandlerFunc {
 			FROM livery_feedbacks f
 			LEFT JOIN livery_packs p ON p.id = f.pack_id
 			LEFT JOIN users hu ON hu.id = f.handled_by
-			WHERE f.reporter_id = $1 AND f.source = 'user'
+			WHERE f.reporter_id = $1
 			ORDER BY f.updated_at DESC, f.created_at DESC
 			LIMIT 100
 		`, uid)
@@ -1632,8 +1718,10 @@ func executeFeedbackHandle(
 			shouldDeletePack = *req.DeletePack
 		}
 		if shouldDeletePack && packID != nil {
-			var covKey string
-			if qErr := tx.QueryRow(ctx, `SELECT cover_key FROM livery_packs WHERE id = $1`, *packID).Scan(&covKey); qErr == nil {
+			var covKey, delCat string
+			var delYear *int16
+			var delGPID *int
+			if qErr := tx.QueryRow(ctx, `SELECT cover_key, category, season_year, gp_id FROM livery_packs WHERE id = $1`, *packID).Scan(&covKey, &delCat, &delYear, &delGPID); qErr == nil {
 				if covKey != "" {
 					keysToDelete = append(keysToDelete, covKey)
 				}
@@ -1666,6 +1754,7 @@ func executeFeedbackHandle(
 					WHERE target_pack_id = $1 AND submitter_id = $6 AND status = 'approved'
 				`, *packID, note, pKind, pDays, handlerUserID, *effAuthorID)
 				_, _ = tx.Exec(ctx, `DELETE FROM livery_packs WHERE id = $1`, *packID)
+				_ = model.SyncCanonicalRealEraTitlesTx(ctx, tx, delCat, delYear, "", delGPID)
 			}
 		}
 	}

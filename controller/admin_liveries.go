@@ -383,8 +383,10 @@ func ApiAdminLiveryPackDelete(pool *pgxpool.Pool, garage *service.GarageConfig) 
 			key     string
 			backend string
 		}
-		var title, coverKey, coverBackend string
-		if err := tx.QueryRow(ctx, `SELECT title, cover_key, cover_backend FROM livery_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&title, &coverKey, &coverBackend); err != nil {
+		var title, coverKey, coverBackend, delCat string
+		var delYear *int16
+		var delGPID *int
+		if err := tx.QueryRow(ctx, `SELECT title, cover_key, cover_backend, category, season_year, gp_id FROM livery_packs WHERE id = $1 FOR UPDATE`, packID).Scan(&title, &coverKey, &coverBackend, &delCat, &delYear, &delGPID); err != nil {
 			common.ApiError(c, http.StatusNotFound, "涂装包不存在")
 			return
 		}
@@ -411,6 +413,7 @@ func ApiAdminLiveryPackDelete(pool *pgxpool.Pool, garage *service.GarageConfig) 
 			common.ApiError(c, http.StatusInternalServerError, "下架涂装失败")
 			return
 		}
+		_ = model.SyncCanonicalRealEraTitlesTx(ctx, tx, delCat, delYear, "", delGPID)
 		_ = model.WriteAppLogTx(ctx, tx, "warn", "admin", "delete_livery_pack", currentAdminUsername(c),
 			fmt.Sprintf("管理员下架整套涂装：%s", title), map[string]any{"pack_id": packID.String()})
 		if err := tx.Commit(ctx); err != nil {
@@ -465,8 +468,13 @@ func ApiAdminLiveryPackItemDelete(pool *pgxpool.Pool, garage *service.GarageConf
 		_ = tx.QueryRow(ctx, `SELECT COUNT(*) FROM livery_items WHERE pack_id = $1`, packID).Scan(&remaining)
 		var expiredDraftKeys []string
 		if remaining == 0 {
+			var delCat string
+			var delYear *int16
+			var delGPID *int
+			_ = tx.QueryRow(ctx, `SELECT category, season_year, gp_id FROM livery_packs WHERE id = $1`, packID).Scan(&delCat, &delYear, &delGPID)
 			expiredDraftKeys = expireAffectedDraftsTx(ctx, tx, &packID, "", nil, nil, nil, true)
 			_, _ = tx.Exec(ctx, `DELETE FROM livery_packs WHERE id = $1`, packID)
+			_ = model.SyncCanonicalRealEraTitlesTx(ctx, tx, delCat, delYear, "", delGPID)
 		} else {
 			newEra, _ := model.ComputePackEraFromItemsTx(ctx, tx, packID)
 			var firstPrev, firstBackend string

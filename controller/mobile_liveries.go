@@ -183,7 +183,7 @@ func MobileLiveryCatalog(pool *pgxpool.Pool) gin.HandlerFunc {
 				"max_png_bytes":       constant.MaxLiveryPNGBytes,
 				"max_final_png_bytes": constant.MaxLiveryFinalPNGBytes,
 				"cooldown_days":       []int{3, 7, 15, 30},
-				"require_png_only":    true,
+				"require_png_only":    false,
 				"require_1_to_1":      true,
 				"normalize_edges":     []int{1024, 2048},
 			},
@@ -482,7 +482,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
-		var category, packKind, gpName, title, desc, coverKey, coverBackend, ownerName string
+		var category, packKind, gpName, title, desc, coverKey, coverBackend, ownerName, lastUpdateNote string
 		var isOriginal bool
 		var era, seasonYear *int16
 		var gpID *int
@@ -492,8 +492,8 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		err = pool.QueryRow(ctx, `
 			SELECT p.category, p.pack_kind, p.is_original, p.era, p.season_year, p.gp_id,
 			       COALESCE(g.gp_name, ''), p.title, p.description, p.cover_key, p.cover_backend,
-			       p.cover_version, p.bundle_version, p.download_count, p.owner_user_id,
-			       COALESCE(u.username, ''), p.created_at, p.updated_at
+			       p.cover_version, p.bundle_version, p.download_count, p.last_update_note,
+			       p.owner_user_id, COALESCE(u.username, ''), p.created_at, p.updated_at
 			FROM livery_packs p
 			LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
 			LEFT JOIN users u ON u.id = p.owner_user_id
@@ -501,8 +501,8 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		`, packID).Scan(
 			&category, &packKind, &isOriginal, &era, &seasonYear, &gpID,
 			&gpName, &title, &desc, &coverKey, &coverBackend,
-			&coverVer, &bundleVer, &dlCount, &ownerID,
-			&ownerName, &createdAt, &updatedAt,
+			&coverVer, &bundleVer, &dlCount, &lastUpdateNote,
+			&ownerID, &ownerName, &createdAt, &updatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "涂装不存在或已下架")
@@ -543,7 +543,14 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			WHERE pack_id = $1
 		`, packID).Scan(&totalBlobSize, &uniqueAuthorCount, &soleAuthorIDStr)
 
-		etagSeed := fmt.Sprintf("%s|%d|%d|%d|%d|%v|%v|%v|%d|%d", packID.String(), bundleVer, updatedAt.UnixNano(), dlCount, myVer, isMod, hasPendingUpdate, ownerID == uid, totalBlobSize, uniqueAuthorCount)
+		isEditLocked, editLockMessage := queryLockStatusSummary(ctx, pool, lockTargetSpec{
+			Category:     category,
+			TargetPackID: &packID,
+		})
+
+		etagSeed := fmt.Sprintf("%s|%d|%d|%d|%d|%v|%v|%v|%d|%d|%s|%v|%s|%s",
+			packID.String(), bundleVer, updatedAt.UnixNano(), dlCount, myVer, isMod, hasPendingUpdate,
+			ownerID == uid, totalBlobSize, uniqueAuthorCount, lastUpdateNote, isEditLocked, editLockMessage, title)
 		etag := computeShortETag([]byte(etagSeed))
 		if headerMatchesETag(c, etag) {
 			c.Header("ETag", etag)
@@ -657,8 +664,11 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				"description":           desc,
 				"cover_url":             urlResolver.PreviewURL(coverKey, coverBackend),
 				"cover_version":         coverVer,
-				"bundle_version":        bundleVer,
-				"download_count":        dlCount,
+				"bundle_version":           bundleVer,
+				"download_count":           dlCount,
+				"last_update_note":         lastUpdateNote,
+				"is_edit_locked":           isEditLocked,
+				"edit_lock_message":        editLockMessage,
 				"owner_user_id":         ownerID.String(),
 				"owner_username":        ownerName,
 				"contributors":          contributors,
@@ -715,17 +725,41 @@ func MobileLiveryMatchReal(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
-		expectedTitle := constant.StandardRealTitle(category, int16(yearVal), gpName, int16(eraVal))
+		var sessPtr *uuid.UUID
+		if sStr := strings.TrimSpace(c.Query("session_id")); sStr != "" {
+			if parsed, pErr := uuid.Parse(sStr); pErr == nil {
+				sessPtr = &parsed
+			}
+		}
+		y16 := int16(yearVal)
+		e16 := int16(eraVal)
+
+		oppExists, _ := model.HasOppositeRealEraPack(ctx, pool, category, y16, e16, gpIDPtr)
+		expectedTitle := constant.StandardRealTitleWithEraSuffix(category, y16, gpName, e16, oppExists)
 		packID, title, bundleVer, found, err := model.FindCanonicalRealPack(ctx, pool, category, int16(yearVal), int16(eraVal), gpIDPtr)
 		if err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "查询现实涂装索引失败")
 			return
 		}
 		if !found {
+			conflict, _ := checkLiveryConflict(ctx, pool, lockTargetSpec{
+				Category:   category,
+				SeasonYear: &y16,
+				Era:        &e16,
+				GPID:       gpIDPtr,
+			}, sessPtr, nil, false)
+			isLocked := conflict != nil
+			lockMsg := ""
+			if conflict != nil {
+				lockMsg = conflict.Message
+			}
 			c.JSON(http.StatusOK, gin.H{
-				"exists":         false,
-				"expected_title": expectedTitle,
-				"occupied_slots": []any{},
+				"exists":              false,
+				"opposite_era_exists": oppExists,
+				"expected_title":      expectedTitle,
+				"occupied_slots":      []any{},
+				"is_locked":           isLocked,
+				"lock_message":        lockMsg,
 			})
 			return
 		}
@@ -775,13 +809,29 @@ func MobileLiveryMatchReal(pool *pgxpool.Pool) gin.HandlerFunc {
 			}
 		}
 
+		conflict, _ := checkLiveryConflict(ctx, pool, lockTargetSpec{
+			Category:     category,
+			TargetPackID: &packID,
+			SeasonYear:   &y16,
+			Era:          &e16,
+			GPID:         gpIDPtr,
+		}, sessPtr, nil, false)
+		isLocked := conflict != nil
+		lockMsg := ""
+		if conflict != nil {
+			lockMsg = conflict.Message
+		}
+
 		c.JSON(http.StatusOK, gin.H{
-			"exists":           true,
-			"existing_pack_id": packID.String(),
-			"title":            title,
-			"expected_title":   expectedTitle,
-			"bundle_version":   bundleVer,
-			"occupied_slots":   occupied,
+			"exists":              true,
+			"opposite_era_exists": oppExists,
+			"existing_pack_id":    packID.String(),
+			"title":               title,
+			"expected_title":      expectedTitle,
+			"bundle_version":      bundleVer,
+			"occupied_slots":      occupied,
+			"is_locked":           isLocked,
+			"lock_message":        lockMsg,
 		})
 	}
 }
@@ -943,27 +993,22 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			}
 		}
 
-		var insertedNew bool
-		err = tx.QueryRow(ctx, `
+		if _, err = tx.Exec(ctx, `
 			INSERT INTO livery_pack_downloads (pack_id, user_id, downloaded_version)
 			VALUES ($1, $2, $3)
 			ON CONFLICT (pack_id, user_id) DO UPDATE
 			SET downloaded_version = EXCLUDED.downloaded_version,
 			    last_downloaded_at = now()
-			RETURNING (xmax = 0)
-		`, packID, uid, bundleVer).Scan(&insertedNew)
-		if err != nil {
+		`, packID, uid, bundleVer); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "记录下载失败")
 			return
 		}
 
-		// Only increment counter once per unique downloader, not on repeat syncs.
-		if insertedNew {
-			_ = tx.QueryRow(ctx, `
-				UPDATE livery_packs SET download_count = download_count + 1
-				WHERE id = $1 RETURNING download_count
-			`, packID).Scan(&dlCount)
-		}
+		// Requirement #4: Count every download, repeat download, and update synchronization.
+		_ = tx.QueryRow(ctx, `
+			UPDATE livery_packs SET download_count = download_count + 1
+			WHERE id = $1 RETURNING download_count
+		`, packID).Scan(&dlCount)
 
 		type downloadItem struct {
 			ID             string `json:"id"`
@@ -1077,7 +1122,7 @@ func MobileLiveryCheckUpdates(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		rows, err := pool.Query(ctx, `
-			SELECT id, title, bundle_version, cover_key, cover_backend, updated_at
+			SELECT id, title, bundle_version, cover_key, cover_backend, last_update_note, updated_at
 			FROM livery_packs
 			WHERE id = ANY($1)
 		`, uuids)
@@ -1092,21 +1137,23 @@ func MobileLiveryCheckUpdates(pool *pgxpool.Pool) gin.HandlerFunc {
 			Title         string `json:"title"`
 			BundleVersion int64  `json:"bundle_version"`
 			CoverURL      string `json:"cover_url"`
+			UpdateNote    string `json:"update_note"`
 			UpdatedAt     string `json:"updated_at"`
 		}
 		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		var out []verRow
 		for rows.Next() {
 			var id uuid.UUID
-			var title, coverKey, coverBackend string
+			var title, coverKey, coverBackend, updateNote string
 			var bVer int64
 			var upd time.Time
-			if err := rows.Scan(&id, &title, &bVer, &coverKey, &coverBackend, &upd); err == nil {
+			if err := rows.Scan(&id, &title, &bVer, &coverKey, &coverBackend, &updateNote, &upd); err == nil {
 				out = append(out, verRow{
 					PackID:        id.String(),
 					Title:         title,
 					BundleVersion: bVer,
 					CoverURL:      urlResolver.PreviewURL(coverKey, coverBackend),
+					UpdateNote:    updateNote,
 					UpdatedAt:     common.FormatBeijing(upd),
 				})
 			}
@@ -1176,6 +1223,7 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 		}
 
 		var req struct {
+			SessionID           string                   `json:"session_id"`
 			SubmissionID        string                   `json:"submission_id"`
 			ActionType          string                   `json:"action_type"` // create_pack | merge_pack | update_item
 			TargetPackID        string                   `json:"target_pack_id"`
@@ -1196,6 +1244,17 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
 			common.MobileError(c, http.StatusBadRequest, "请求参数无效")
 			return
+		}
+		var sessID uuid.UUID
+		hasSess := false
+		if sStr := strings.TrimSpace(req.SessionID); sStr != "" {
+			parsedSess, sErr := uuid.Parse(sStr)
+			if sErr != nil {
+				common.MobileError(c, http.StatusBadRequest, "无效的会话锁 ID")
+				return
+			}
+			sessID = parsedSess
+			hasSess = true
 		}
 
 		if req.Category != "real_regular" && req.Category != "real_special" && req.Category != "fictional" {
@@ -1267,7 +1326,8 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 				return
 			}
 			meta.PackKind = "pack"
-			meta.Title = constant.StandardRealTitle("real_regular", *meta.SeasonYear, "", *meta.Era)
+			oppReg, _ := model.HasOppositeRealEraPack(ctx, pool, "real_regular", *meta.SeasonYear, *meta.Era, nil)
+			meta.Title = constant.StandardRealTitleWithEraSuffix("real_regular", *meta.SeasonYear, "", *meta.Era, oppReg)
 			if existingID, _, bVer, found, fErr := model.FindCanonicalRealPack(ctx, pool, "real_regular", *meta.SeasonYear, *meta.Era, nil); fErr != nil {
 				common.MobileError(c, http.StatusInternalServerError, "查询已有套装失败")
 				return
@@ -1304,7 +1364,8 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 			meta.GPSlug = gSlug
 			meta.GPName = gName
 			meta.PackKind = "pack"
-			meta.Title = constant.StandardRealTitle("real_special", *meta.SeasonYear, gName, *meta.Era)
+			oppSpec, _ := model.HasOppositeRealEraPack(ctx, pool, "real_special", *meta.SeasonYear, *meta.Era, meta.GPID)
+			meta.Title = constant.StandardRealTitleWithEraSuffix("real_special", *meta.SeasonYear, gName, *meta.Era, oppSpec)
 			if existingID, _, bVer, found, fErr := model.FindCanonicalRealPack(ctx, pool, "real_special", *meta.SeasonYear, *meta.Era, meta.GPID); fErr != nil {
 				common.MobileError(c, http.StatusInternalServerError, "查询已有分站套装失败")
 				return
@@ -1360,6 +1421,44 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 		}
 
 		metaRaw, _ := json.Marshal(meta)
+		lockSpec := lockTargetSpec{
+			Category:     meta.Category,
+			TargetPackID: targetUUID,
+			SeasonYear:   meta.SeasonYear,
+			Era:          meta.Era,
+			GPID:         meta.GPID,
+			Title:        meta.Title,
+		}
+
+		tx, txErr := pool.Begin(ctx)
+		if txErr != nil {
+			common.MobileError(c, http.StatusInternalServerError, "开启草稿事务失败")
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		checkActiveEditorLockOnlyTx := func(targetLockKey string) *liveryLockConflictErr {
+			if targetLockKey == "" {
+				return nil
+			}
+			var holderName string
+			if lErr := tx.QueryRow(ctx, `
+				SELECT COALESCE(u.username, '')
+				FROM livery_edit_locks l
+				LEFT JOIN users u ON u.id = l.holder_user_id
+				WHERE l.lock_key = $1 AND l.expires_at > now()
+			`, targetLockKey).Scan(&holderName); lErr == nil {
+				who := strings.TrimSpace(holderName)
+				if who == "" {
+					who = "其他车手"
+				}
+				return &liveryLockConflictErr{
+					Code:    "active_edit_lock",
+					Message: fmt.Sprintf("当前正由「%s」编辑中，请等待其提交或退出后再试", who),
+				}
+			}
+			return nil
+		}
 
 		if strings.TrimSpace(req.SubmissionID) != "" {
 			subID, sErr := uuid.Parse(strings.TrimSpace(req.SubmissionID))
@@ -1367,28 +1466,62 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 				common.MobileError(c, http.StatusBadRequest, "无效的草稿 ID")
 				return
 			}
-			var prevMetaRaw []byte
-			if qErr := pool.QueryRow(ctx, `
-				SELECT meta_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
-			`, subID, uid).Scan(&prevMetaRaw); qErr == nil {
-				var prevMeta model.SubmissionMeta
-				if json.Unmarshal(prevMetaRaw, &prevMeta) == nil && prevMeta.SkipProofRequirement &&
-					targetUUID == nil && meta.Category == "fictional" && meta.IsOriginal {
-					meta.SkipProofRequirement = true
-				}
+			var curStatus, curPenaltyKind string
+			var prevMetaRaw, curItemsRaw []byte
+			if qErr := tx.QueryRow(ctx, `
+				SELECT status, penalty_kind, meta_json, items_json
+				FROM livery_submissions
+				WHERE id = $1 AND submitter_id = $2
+				FOR UPDATE
+			`, subID, uid).Scan(&curStatus, &curPenaltyKind, &prevMetaRaw, &curItemsRaw); qErr != nil {
+				common.MobileError(c, http.StatusNotFound, "草稿不存在")
+				return
+			}
+			if !isSubmissionEditableState(curStatus, curPenaltyKind, prevMetaRaw, curItemsRaw) {
+				common.MobileError(c, http.StatusConflict, "当前状态不可编辑")
+				return
+			}
+			var prevMeta model.SubmissionMeta
+			if json.Unmarshal(prevMetaRaw, &prevMeta) == nil && prevMeta.SkipProofRequirement &&
+				targetUUID == nil && meta.Category == "fictional" && meta.IsOriginal {
+				meta.SkipProofRequirement = true
 			}
 			metaRaw, _ = json.Marshal(meta)
-			tag, uErr := pool.Exec(ctx, `
+
+			if hasSess {
+				_, conflict, lockErr := acquireOrRefreshEditLockTx(ctx, tx, uid, sessID, lockSpec, &subID, meta.Title, targetUUID == nil)
+				if lockErr != nil {
+					common.MobileError(c, http.StatusInternalServerError, "校验编辑锁失败")
+					return
+				}
+				if conflict != nil {
+					body := gin.H{"error": conflict.Message, "code": conflict.Code}
+					if conflict.ExistingPackID != nil {
+						body["existing_pack_id"] = conflict.ExistingPackID.String()
+					}
+					c.JSON(http.StatusConflict, body)
+					return
+				}
+			} else if conflict := checkActiveEditorLockOnlyTx(computeLiveryLockKey(lockSpec)); conflict != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": conflict.Message, "code": conflict.Code})
+				return
+			}
+
+			tag, uErr := tx.Exec(ctx, `
 				UPDATE livery_submissions
 				SET action_type         = $3,
 				    target_pack_id      = $4,
 				    base_bundle_version = COALESCE(base_bundle_version, $6),
 				    meta_json           = $5,
 				    updated_at          = now()
-				WHERE id = $1 AND submitter_id = $2 AND status IN ('draft', 'rejected_editable')
+				WHERE id = $1 AND submitter_id = $2
 			`, subID, uid, req.ActionType, targetUUID, metaRaw, targetBundleVer)
 			if uErr != nil || tag.RowsAffected() == 0 {
-				common.MobileError(c, http.StatusNotFound, "草稿不存在或当前状态不可编辑")
+				common.MobileError(c, http.StatusInternalServerError, "更新草稿失败")
+				return
+			}
+			if cErr := tx.Commit(ctx); cErr != nil {
+				common.MobileError(c, http.StatusInternalServerError, "提交草稿事务失败")
 				return
 			}
 			c.JSON(http.StatusOK, gin.H{
@@ -1401,13 +1534,48 @@ func MobileLiveryCreateOrUpdateDraft(pool *pgxpool.Pool, garage *service.GarageC
 		}
 
 		subID, _ := uuid.NewV7()
+		var acquiredLockKey string
+		if hasSess {
+			var conflict *liveryLockConflictErr
+			var lockErr error
+			acquiredLockKey, conflict, lockErr = acquireOrRefreshEditLockTx(ctx, tx, uid, sessID, lockSpec, nil, meta.Title, targetUUID == nil)
+			if lockErr != nil {
+				common.MobileError(c, http.StatusInternalServerError, "校验编辑锁失败")
+				return
+			}
+			if conflict != nil {
+				body := gin.H{"error": conflict.Message, "code": conflict.Code}
+				if conflict.ExistingPackID != nil {
+					body["existing_pack_id"] = conflict.ExistingPackID.String()
+				}
+				c.JSON(http.StatusConflict, body)
+				return
+			}
+		} else if conflict := checkActiveEditorLockOnlyTx(computeLiveryLockKey(lockSpec)); conflict != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": conflict.Message, "code": conflict.Code})
+			return
+		}
+
 		emptyItems := []byte("[]")
-		if _, err := pool.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO livery_submissions (
 				id, submitter_id, action_type, target_pack_id, base_bundle_version, status, meta_json, items_json
 			) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7)
 		`, subID, uid, req.ActionType, targetUUID, targetBundleVer, metaRaw, emptyItems); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "创建涂装草稿失败")
+			return
+		}
+		if hasSess && acquiredLockKey != "" {
+			if _, lUpdErr := tx.Exec(ctx, `
+				UPDATE livery_edit_locks SET submission_id = $2
+				WHERE lock_key = $1 AND session_id = $3 AND holder_user_id = $4
+			`, acquiredLockKey, subID, sessID, uid); lUpdErr != nil {
+				common.MobileError(c, http.StatusInternalServerError, "关联草稿编辑锁失败")
+				return
+			}
+		}
+		if cErr := tx.Commit(ctx); cErr != nil {
+			common.MobileError(c, http.StatusInternalServerError, "提交草稿事务失败")
 			return
 		}
 
@@ -1477,16 +1645,16 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		}
 
 		// Quick pre-check before streaming file bytes.
-		var curStatus string
-		var metaRaw []byte
+		var curStatus, curPenaltyKind string
+		var metaRaw, curItemsRaw []byte
 		err = pool.QueryRow(ctx, `
-			SELECT status, meta_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
-		`, subID, uid).Scan(&curStatus, &metaRaw)
+			SELECT status, penalty_kind, meta_json, items_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
+		`, subID, uid).Scan(&curStatus, &curPenaltyKind, &metaRaw, &curItemsRaw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if curStatus != "draft" && curStatus != "rejected_editable" {
+		if !isSubmissionEditableState(curStatus, curPenaltyKind, metaRaw, curItemsRaw) {
 			common.MobileError(c, http.StatusConflict, "当前状态不允许修改文件")
 			return
 		}
@@ -1499,11 +1667,11 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 
 		fh, err := c.FormFile("file")
 		if err != nil {
-			common.MobileError(c, http.StatusBadRequest, "缺少 PNG 文件字段 file")
+			common.MobileError(c, http.StatusBadRequest, "缺少图片文件字段 file")
 			return
 		}
 		if fh.Size > int64(constant.MaxLiveryPNGBytes) {
-			common.MobileError(c, http.StatusRequestEntityTooLarge, "单个 PNG 文件不能超过 32MB")
+			common.MobileError(c, http.StatusRequestEntityTooLarge, "单个涂装图片不能超过 32MB")
 			return
 		}
 		f, err := fh.Open()
@@ -1514,7 +1682,7 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		rawPNG, err := io.ReadAll(io.LimitReader(f, constant.MaxLiveryPNGBytes+1))
 		_ = f.Close()
 		if err != nil {
-			common.MobileError(c, http.StatusBadRequest, "读取 PNG 数据失败")
+			common.MobileError(c, http.StatusBadRequest, "读取图片数据失败")
 			return
 		}
 
@@ -1591,20 +1759,20 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var lockedStatus string
-		var itemsRaw, backupRaw []byte
+		var lockedStatus, lockedPenaltyKind string
+		var lockedMetaRaw, itemsRaw, backupRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT status, items_json, draft_backup_json FROM livery_submissions
+			SELECT status, penalty_kind, meta_json, items_json, draft_backup_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&lockedStatus, &itemsRaw, &backupRaw); err != nil {
+		`, subID, uid).Scan(&lockedStatus, &lockedPenaltyKind, &lockedMetaRaw, &itemsRaw, &backupRaw); err != nil {
 			_ = tx.Rollback(ctx)
 			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
 			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
+		if !isSubmissionEditableState(lockedStatus, lockedPenaltyKind, lockedMetaRaw, itemsRaw) {
 			_ = tx.Rollback(ctx)
 			service.DeleteLiveryObjectByBackend(ctx, pool, garage, previewKey, backend)
 			service.DeleteLiveryObjectByBackend(ctx, pool, garage, blobKey, blobBackend)
@@ -1704,17 +1872,17 @@ func MobileLiveryUpdateSlotFlags(pool *pgxpool.Pool, garage *service.GarageConfi
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var lockedStatus string
-		var itemsRaw []byte
+		var lockedStatus, lockedPenaltyKind string
+		var lockedMetaRaw, itemsRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT status, items_json FROM livery_submissions
+			SELECT status, penalty_kind, meta_json, items_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&lockedStatus, &itemsRaw); err != nil {
+		`, subID, uid).Scan(&lockedStatus, &lockedPenaltyKind, &lockedMetaRaw, &itemsRaw); err != nil {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
+		if !isSubmissionEditableState(lockedStatus, lockedPenaltyKind, lockedMetaRaw, itemsRaw) {
 			common.MobileError(c, http.StatusConflict, "当前状态不可编辑")
 			return
 		}
@@ -1778,17 +1946,17 @@ func MobileLiveryDeleteSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var lockedStatus string
-		var itemsRaw, backupRaw []byte
+		var lockedStatus, lockedPenaltyKind string
+		var lockedMetaRaw, itemsRaw, backupRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT status, items_json, draft_backup_json FROM livery_submissions
+			SELECT status, penalty_kind, meta_json, items_json, draft_backup_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&lockedStatus, &itemsRaw, &backupRaw); err != nil {
+		`, subID, uid).Scan(&lockedStatus, &lockedPenaltyKind, &lockedMetaRaw, &itemsRaw, &backupRaw); err != nil {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
+		if !isSubmissionEditableState(lockedStatus, lockedPenaltyKind, lockedMetaRaw, itemsRaw) {
 			common.MobileError(c, http.StatusConflict, "当前状态不可删除文件")
 			return
 		}
@@ -1844,6 +2012,22 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 			common.MobileError(c, http.StatusBadRequest, "无效的提交单 ID")
 			return
 		}
+		var sessPtr *uuid.UUID
+		if c.Request.Body != nil {
+			var body struct {
+				SessionID string `json:"session_id"`
+			}
+			if decErr := common.DecodeJSON(c.Request.Body, &body); decErr == nil {
+				if sStr := strings.TrimSpace(body.SessionID); sStr != "" {
+					parsedSess, pErr := uuid.Parse(sStr)
+					if pErr != nil {
+						common.MobileError(c, http.StatusBadRequest, "无效的会话锁 ID")
+						return
+					}
+					sessPtr = &parsedSess
+				}
+			}
+		}
 		if expired, exErr := checkAndExpireSingleDraft(ctx, pool, garage, subID, uid); exErr != nil {
 			if errors.Is(exErr, pgx.ErrNoRows) {
 				common.MobileError(c, http.StatusNotFound, "提交单不存在")
@@ -1861,16 +2045,16 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var actionType, status string
+		var actionType, status, penaltyKind string
 		var targetPackID *uuid.UUID
 		var baseBundleVer *int64
 		var metaRaw, itemsRaw, proofsRaw, backupRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT action_type, target_pack_id, base_bundle_version, status, meta_json, items_json, proof_images_json, draft_backup_json
+			SELECT action_type, target_pack_id, base_bundle_version, status, penalty_kind, meta_json, items_json, proof_images_json, draft_backup_json
 			FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&actionType, &targetPackID, &baseBundleVer, &status, &metaRaw, &itemsRaw, &proofsRaw, &backupRaw); err != nil {
+		`, subID, uid).Scan(&actionType, &targetPackID, &baseBundleVer, &status, &penaltyKind, &metaRaw, &itemsRaw, &proofsRaw, &backupRaw); err != nil {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
@@ -1878,7 +2062,7 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 			common.MobileError(c, http.StatusConflict, "该涂装在市场已发生变更，草稿已自动失效")
 			return
 		}
-		if status != "draft" && status != "rejected_editable" {
+		if !isSubmissionEditableState(status, penaltyKind, metaRaw, itemsRaw) {
 			common.MobileError(c, http.StatusConflict, "该提交单已处于审核或完结状态")
 			return
 		}
@@ -1936,6 +2120,11 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 		if valErr != "" {
 			common.MobileError(c, http.StatusBadRequest, valErr)
 			return
+		}
+		if (normalizedMeta.Category == "real_regular" || normalizedMeta.Category == "real_special") &&
+			normalizedMeta.SeasonYear != nil && normalizedMeta.Era != nil {
+			oppExists, _ := model.HasOppositeRealEraPack(ctx, tx, normalizedMeta.Category, *normalizedMeta.SeasonYear, *normalizedMeta.Era, normalizedMeta.GPID)
+			normalizedMeta.Title = constant.StandardRealTitleWithEraSuffix(normalizedMeta.Category, *normalizedMeta.SeasonYear, normalizedMeta.GPName, *normalizedMeta.Era, oppExists)
 		}
 		if targetPackID == nil && normalizedMeta.Category == "fictional" && normalizedMeta.IsOriginal && !normalizedMeta.SkipProofRequirement && len(proofs) == 0 {
 			common.MobileError(c, http.StatusBadRequest, "原创虚构涂装请至少上传 1 张工程文件截图作为原创证明")
@@ -2006,11 +2195,34 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 		}
 		newMetaRaw, _ := json.Marshal(normalizedMeta)
 
+		lockSpec := lockTargetSpec{
+			Category:     normalizedMeta.Category,
+			TargetPackID: targetPackID,
+			SeasonYear:   normalizedMeta.SeasonYear,
+			Era:          normalizedMeta.Era,
+			GPID:         normalizedMeta.GPID,
+			Title:        normalizedMeta.Title,
+		}
+		lockKey := computeLiveryLockKey(lockSpec)
+		conflict, cErr := checkLiveryConflict(ctx, tx, lockSpec, sessPtr, &subID, targetPackID == nil)
+		if cErr != nil {
+			common.MobileError(c, http.StatusInternalServerError, "校验涂装并发锁失败")
+			return
+		}
+		if conflict != nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": conflict.Message,
+				"code":  conflict.Code,
+			})
+			return
+		}
+
 		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions
 			SET action_type = $2,
 			    target_pack_id = $3,
 			    status = 'pending',
+			    lock_key = NULLIF($5, ''),
 			    meta_json = $4,
 			    draft_backup_json = NULL,
 			    claimed_by = NULL,
@@ -2018,14 +2230,21 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 			    review_reason = '',
 			    updated_at = now()
 			WHERE id = $1
-		`, subID, actionType, targetPackID, newMetaRaw); err != nil {
-			if isPgUniqueViolation(err, "uq_livery_submissions_one_active_update_per_pack") {
-				common.MobileError(c, http.StatusConflict, "该涂装当前已有正在审核的更新请求，请等待当前更新审核完成后再提交")
+		`, subID, actionType, targetPackID, newMetaRaw, lockKey); err != nil {
+			if isPgUniqueViolation(err, "uq_livery_submissions_one_active_update_per_pack") ||
+				isPgUniqueViolation(err, "uq_livery_submissions_active_lock_key") {
+				common.MobileError(c, http.StatusConflict, "该涂装当前已有正在审核的提交，请等待当前审核完成后再提交")
 				return
 			}
 			common.MobileError(c, http.StatusInternalServerError, "提交审核失败")
 			return
 		}
+		_, _ = tx.Exec(ctx, `
+			DELETE FROM livery_edit_locks
+			WHERE submission_id = $1
+			   OR ($2::uuid IS NOT NULL AND session_id = $2)
+			   OR ($3 <> '' AND lock_key = $3 AND holder_user_id = $4)
+		`, subID, sessPtr, lockKey, uid)
 
 		_ = model.WriteAppLogTx(ctx, tx, "info", "livery", "submit_livery", st.Username,
 			fmt.Sprintf("提交涂装审核：%s (%d 件)", normalizedMeta.Title, len(items)),
@@ -2079,7 +2298,7 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 
 		rows, err := pool.Query(ctx, `
 			SELECT s.id, s.action_type, s.target_pack_id, s.base_bundle_version, s.status, s.meta_json, s.items_json,
-			       s.proof_images_json, s.draft_backup_json, s.approved_bundle_version, p.bundle_version, p.is_original,
+			       s.proof_images_json, s.draft_backup_json, s.approved_bundle_version, p.bundle_version, p.is_original, COALESCE(p.title, ''),
 			       s.review_reason, s.penalty_kind, s.penalty_days, s.created_at, s.updated_at, s.reviewed_at
 			FROM livery_submissions s
 			LEFT JOIN livery_packs p ON p.id = s.target_pack_id
@@ -2118,7 +2337,7 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 		var subRows []subRow
 		for rows.Next() {
 			var id uuid.UUID
-			var actionType, status, reviewReason, penaltyKind string
+			var actionType, status, packTitle, reviewReason, penaltyKind string
 			var targetPackID *uuid.UUID
 			var metaRaw, itemsRaw, proofsRaw, backupRaw []byte
 			var baseVer, approvedVer, packVer *int64
@@ -2128,13 +2347,16 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 			var reviewedAt *time.Time
 			if err := rows.Scan(
 				&id, &actionType, &targetPackID, &baseVer, &status, &metaRaw, &itemsRaw,
-				&proofsRaw, &backupRaw, &approvedVer, &packVer, &packIsOrig,
+				&proofsRaw, &backupRaw, &approvedVer, &packVer, &packIsOrig, &packTitle,
 				&reviewReason, &penaltyKind, &penaltyDays, &createdAt, &updatedAt, &reviewedAt,
 			); err != nil {
 				continue
 			}
 			var meta model.SubmissionMeta
 			_ = json.Unmarshal(metaRaw, &meta)
+			if packTitle != "" {
+				meta.Title = packTitle
+			}
 			staged, _ := model.ParseStagedItemsJSON(itemsRaw)
 			proofs, _ := model.ParseProofImagesJSON(proofsRaw)
 			subRows = append(subRows, subRow{
@@ -2199,7 +2421,8 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 				r.approvedBundleVer != nil &&
 				*r.approvedBundleVer == *r.packBundleVer
 
-			isEditableOrActive := r.status == "draft" || r.status == "pending" || r.status == "claimed" || r.status == "rejected_editable"
+			canReeditOrigModRemoved := r.status == "mod_removed" && r.penaltyKind == "none" && (r.meta.SkipProofRequirement || len(r.staged) > 0)
+			isEditableOrActive := r.status == "draft" || r.status == "pending" || r.status == "claimed" || r.status == "rejected_editable" || canReeditOrigModRemoved
 			allowPreviews := isEditableOrActive || isLatestVersion || r.status == "publishing"
 
 			var liveItems []livePackItemSnapshot
@@ -2347,6 +2570,22 @@ func MobileLiveryReopenSubmission(pool *pgxpool.Pool) gin.HandlerFunc {
 			common.MobileError(c, http.StatusBadRequest, "无效的提交单 ID")
 			return
 		}
+		var sessPtr *uuid.UUID
+		if c.Request.Body != nil {
+			var body struct {
+				SessionID string `json:"session_id"`
+			}
+			if decErr := common.DecodeJSON(c.Request.Body, &body); decErr == nil {
+				if sStr := strings.TrimSpace(body.SessionID); sStr != "" {
+					parsedSess, pErr := uuid.Parse(sStr)
+					if pErr != nil {
+						common.MobileError(c, http.StatusBadRequest, "无效的会话锁 ID")
+						return
+					}
+					sessPtr = &parsedSess
+				}
+			}
+		}
 		releaseExpiredClaims(ctx, pool)
 
 		tx, err := pool.Begin(ctx)
@@ -2357,11 +2596,13 @@ func MobileLiveryReopenSubmission(pool *pgxpool.Pool) gin.HandlerFunc {
 		defer func() { _ = tx.Rollback(ctx) }()
 
 		var status string
+		var targetPackID *uuid.UUID
+		var metaRaw []byte
 		err = tx.QueryRow(ctx, `
-			SELECT status FROM livery_submissions
+			SELECT status, target_pack_id, meta_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&status)
+		`, subID, uid).Scan(&status, &targetPackID, &metaRaw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
@@ -2379,9 +2620,32 @@ func MobileLiveryReopenSubmission(pool *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 
+		if sessPtr != nil {
+			var meta model.SubmissionMeta
+			_ = json.Unmarshal(metaRaw, &meta)
+			spec := lockTargetSpec{
+				Category:     meta.Category,
+				TargetPackID: targetPackID,
+				SeasonYear:   meta.SeasonYear,
+				Era:          meta.Era,
+				GPID:         meta.GPID,
+				Title:        meta.Title,
+			}
+			_, conflict, lockErr := acquireOrRefreshEditLockTx(ctx, tx, uid, *sessPtr, spec, &subID, meta.Title, targetPackID == nil)
+			if lockErr != nil {
+				common.MobileError(c, http.StatusInternalServerError, "校验编辑锁失败")
+				return
+			}
+			if conflict != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": conflict.Message, "code": conflict.Code})
+				return
+			}
+		}
+
 		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions
 			SET status = 'draft',
+			    lock_key = NULL,
 			    claimed_by = NULL,
 			    claim_expires_at = NULL,
 			    updated_at = now()
@@ -2427,12 +2691,12 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 			return
 		}
 
-		var curStatus string
+		var curStatus, curPenaltyKind string
 		var targetPackID *uuid.UUID
-		var proofsRaw []byte
+		var metaRaw, itemsRaw, proofsRaw []byte
 		if err := pool.QueryRow(ctx, `
-			SELECT status, target_pack_id, proof_images_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
-		`, subID, uid).Scan(&curStatus, &targetPackID, &proofsRaw); err != nil {
+			SELECT status, penalty_kind, target_pack_id, meta_json, items_json, proof_images_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
+		`, subID, uid).Scan(&curStatus, &curPenaltyKind, &targetPackID, &metaRaw, &itemsRaw, &proofsRaw); err != nil {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
@@ -2440,7 +2704,7 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 			common.MobileError(c, http.StatusBadRequest, "仅全新上传原创虚构涂装需要上传原创作品证明")
 			return
 		}
-		if curStatus != "draft" && curStatus != "rejected_editable" {
+		if !isSubmissionEditableState(curStatus, curPenaltyKind, metaRaw, itemsRaw) {
 			common.MobileError(c, http.StatusConflict, "当前状态不允许上传证明截图")
 			return
 		}
@@ -2518,20 +2782,20 @@ func MobileLiveryUploadProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var lockedStatus string
-		var lockedProofsRaw []byte
+		var lockedStatus, lockedPenaltyKind string
+		var lockedMetaRaw, lockedItemsRaw, lockedProofsRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT status, proof_images_json FROM livery_submissions
+			SELECT status, penalty_kind, meta_json, items_json, proof_images_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&lockedStatus, &lockedProofsRaw); err != nil {
+		`, subID, uid).Scan(&lockedStatus, &lockedPenaltyKind, &lockedMetaRaw, &lockedItemsRaw, &lockedProofsRaw); err != nil {
 			_ = tx.Rollback(ctx)
 			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
 			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
+		if !isSubmissionEditableState(lockedStatus, lockedPenaltyKind, lockedMetaRaw, lockedItemsRaw) {
 			_ = tx.Rollback(ctx)
 			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, fullKey, backend)
 			service.DeleteLiveryObjectByBackend(context.Background(), pool, garage, thumbKey, backend)
@@ -2613,17 +2877,17 @@ func MobileLiveryDeleteProofImage(pool *pgxpool.Pool, garage *service.GarageConf
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var lockedStatus string
-		var proofsRaw, backupRaw []byte
+		var lockedStatus, lockedPenaltyKind string
+		var lockedMetaRaw, lockedItemsRaw, proofsRaw, backupRaw []byte
 		if err := tx.QueryRow(ctx, `
-			SELECT status, proof_images_json, draft_backup_json FROM livery_submissions
+			SELECT status, penalty_kind, meta_json, items_json, proof_images_json, draft_backup_json FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&lockedStatus, &proofsRaw, &backupRaw); err != nil {
+		`, subID, uid).Scan(&lockedStatus, &lockedPenaltyKind, &lockedMetaRaw, &lockedItemsRaw, &proofsRaw, &backupRaw); err != nil {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
-		if lockedStatus != "draft" && lockedStatus != "rejected_editable" {
+		if !isSubmissionEditableState(lockedStatus, lockedPenaltyKind, lockedMetaRaw, lockedItemsRaw) {
 			common.MobileError(c, http.StatusConflict, "当前状态不允许删除证明截图")
 			return
 		}
@@ -2721,28 +2985,30 @@ func MobileLiveryDeleteSubmission(pool *pgxpool.Pool, garage *service.GarageConf
 		discard := strings.TrimSpace(c.Query("discard")) == "1"
 		releaseExpiredClaims(ctx, pool)
 
-		var itemsRaw, proofsRaw, backupRaw []byte
-		var status string
+		var metaRaw, itemsRaw, proofsRaw, backupRaw []byte
+		var status, penaltyKind string
 		err = pool.QueryRow(ctx, `
-			SELECT status, items_json, proof_images_json, draft_backup_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
-		`, subID, uid).Scan(&status, &itemsRaw, &proofsRaw, &backupRaw)
+			SELECT status, penalty_kind, meta_json, items_json, proof_images_json, draft_backup_json FROM livery_submissions WHERE id = $1 AND submitter_id = $2
+		`, subID, uid).Scan(&status, &penaltyKind, &metaRaw, &itemsRaw, &proofsRaw, &backupRaw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "提交单不存在")
 			return
 		}
+		_, _ = pool.Exec(ctx, `DELETE FROM livery_edit_locks WHERE submission_id = $1`, subID)
 		if discard && status == "draft" {
 			if _, err := pool.Exec(ctx, `DELETE FROM livery_submissions WHERE id = $1 AND submitter_id = $2 AND status = 'draft'`, subID, uid); err != nil {
 				common.MobileError(c, http.StatusInternalServerError, "删除草稿失败")
 				return
 			}
 		} else {
-			if status != "draft" && status != "pending" && status != "rejected_editable" {
+			if status != "pending" && !isSubmissionEditableState(status, penaltyKind, metaRaw, itemsRaw) {
 				common.MobileError(c, http.StatusConflict, "当前状态不允许撤回删除")
 				return
 			}
 			if _, err := pool.Exec(ctx, `
 				UPDATE livery_submissions
 				SET status = 'withdrawn',
+				    lock_key = NULL,
 				    items_json = '[]'::jsonb,
 				    proof_images_json = '[]'::jsonb,
 				    draft_backup_json = NULL,
@@ -3608,6 +3874,7 @@ func executeSubmissionDecision(
 		if _, err := pool.Exec(ctx, `
 			UPDATE livery_submissions
 			SET status = 'rejected_editable',
+			    lock_key = NULL,
 			    claimed_by = NULL,
 			    claim_expires_at = NULL,
 			    reviewed_by = $2,
@@ -3637,6 +3904,7 @@ func executeSubmissionDecision(
 		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions
 			SET status = 'deleted_violation',
+			    lock_key = NULL,
 			    items_json = $2,
 			    proof_images_json = '[]'::jsonb,
 			    claimed_by = NULL,
@@ -3775,7 +4043,8 @@ func executeSubmissionDecision(
 		WHERE id = $1 AND status = $6
 	`, subID, actionType, targetPackID, reviewerUserID, approveReason, status)
 	if err != nil {
-		if isPgUniqueViolation(err, "uq_livery_submissions_one_active_update_per_pack") {
+		if isPgUniqueViolation(err, "uq_livery_submissions_one_active_update_per_pack") ||
+			isPgUniqueViolation(err, "uq_livery_submissions_active_lock_key") {
 			return http.StatusConflict, "目标涂装已有更新正在处理中，请稍后重试", nil
 		}
 		return http.StatusInternalServerError, "提交上架任务失败", nil
@@ -3897,6 +4166,7 @@ func enqueueAsyncSubmissionPublish(pool *pgxpool.Pool, garage *service.GarageCon
 		_, _ = pool.Exec(rbCtx, `
 			UPDATE livery_submissions
 			SET status = 'pending',
+			    lock_key = CASE WHEN lock_key IS NOT NULL AND lock_key <> '' THEN lock_key ELSE NULL END,
 			    claimed_by = NULL,
 			    claim_expires_at = NULL,
 			    reviewed_by = NULL,
@@ -4366,31 +4636,37 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 		}
 
 		descUpdate := meta.DescriptionProvided || meta.Description != ""
+		updateNote := ""
+		if actionType != "create_pack" {
+			updateNote = strings.TrimSpace(meta.ReviewNote)
+		}
 		if meta.Category == "fictional" {
 			computedEra, _ := model.ComputePackEraFromItemsTx(ctx, tx, packID)
 			_ = tx.QueryRow(ctx, `
 				UPDATE livery_packs
-				SET title          = CASE WHEN $2 <> '' THEN $2 ELSE title END,
-				    description    = CASE WHEN $3 THEN $4 ELSE description END,
-				    era            = $5,
-				    cover_key      = CASE WHEN $6 <> '' THEN $6 ELSE cover_key END,
-				    cover_backend  = CASE WHEN $6 <> '' AND $7 <> '' THEN $7 ELSE cover_backend END,
-				    bundle_version = bundle_version + 1,
-				    updated_at     = now()
+				SET title            = CASE WHEN $2 <> '' THEN $2 ELSE title END,
+				    description      = CASE WHEN $3 THEN $4 ELSE description END,
+				    era              = $5,
+				    cover_key        = CASE WHEN $6 <> '' THEN $6 ELSE cover_key END,
+				    cover_backend    = CASE WHEN $6 <> '' AND $7 <> '' THEN $7 ELSE cover_backend END,
+				    last_update_note = $8,
+				    bundle_version   = bundle_version + 1,
+				    updated_at       = now()
 				WHERE id = $1
 				RETURNING bundle_version
-			`, packID, meta.Title, descUpdate, meta.Description, computedEra, fallbackPrev, fallbackBackend).Scan(&approvedBundleVer)
+			`, packID, meta.Title, descUpdate, meta.Description, computedEra, fallbackPrev, fallbackBackend, updateNote).Scan(&approvedBundleVer)
 		} else {
 			_ = tx.QueryRow(ctx, `
 				UPDATE livery_packs
-				SET description    = CASE WHEN $2 THEN $3 ELSE description END,
-				    cover_key      = CASE WHEN $4 <> '' THEN $4 ELSE cover_key END,
-				    cover_backend  = CASE WHEN $4 <> '' AND $5 <> '' THEN $5 ELSE cover_backend END,
-				    bundle_version = bundle_version + 1,
-				    updated_at     = now()
+				SET description      = CASE WHEN $2 THEN $3 ELSE description END,
+				    cover_key        = CASE WHEN $4 <> '' THEN $4 ELSE cover_key END,
+				    cover_backend    = CASE WHEN $4 <> '' AND $5 <> '' THEN $5 ELSE cover_backend END,
+				    last_update_note = $6,
+				    bundle_version   = bundle_version + 1,
+				    updated_at       = now()
 				WHERE id = $1
 				RETURNING bundle_version
-			`, packID, descUpdate, meta.Description, fallbackPrev, fallbackBackend).Scan(&approvedBundleVer)
+			`, packID, descUpdate, meta.Description, fallbackPrev, fallbackBackend, updateNote).Scan(&approvedBundleVer)
 		}
 	}
 
@@ -4403,6 +4679,7 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 		UPDATE livery_submissions
 		SET target_pack_id = $2,
 		    status = 'approved',
+		    lock_key = NULL,
 		    approved_bundle_version = $5,
 		    proof_images_json = '[]'::jsonb,
 		    claimed_by = NULL,
@@ -4417,6 +4694,13 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 	`, subID, packID, job.reviewerUserID, job.approveReason, approvedBundleVer); err != nil {
 		cleanupNeeded = true
 		return fmt.Errorf("更新审核状态失败: %w", err)
+	}
+
+	if meta.Category == "real_regular" || meta.Category == "real_special" {
+		if syncErr := model.SyncCanonicalRealEraTitlesTx(ctx, tx, meta.Category, meta.SeasonYear, meta.GPName, meta.GPID); syncErr != nil {
+			cleanupNeeded = true
+			return fmt.Errorf("同步现实涂装时代后缀标题失败: %w", syncErr)
+		}
 	}
 
 	expiredDraftKeys := expireAffectedDraftsTx(ctx, tx, &packID, meta.Category, meta.SeasonYear, meta.Era, meta.GPID, false)

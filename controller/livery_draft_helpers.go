@@ -260,6 +260,7 @@ func checkAndExpireSingleDraft(ctx context.Context, pool *pgxpool.Pool, garage *
 	if _, err := tx.Exec(ctx, `
 		UPDATE livery_submissions
 		SET status = 'draft_expired',
+		    lock_key = NULL,
 		    items_json = '[]'::jsonb,
 		    proof_images_json = '[]'::jsonb,
 		    draft_backup_json = NULL,
@@ -268,6 +269,7 @@ func checkAndExpireSingleDraft(ctx context.Context, pool *pgxpool.Pool, garage *
 	`, subID); err != nil {
 		return false, err
 	}
+	_, _ = tx.Exec(ctx, `DELETE FROM livery_edit_locks WHERE submission_id = $1`, subID)
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
@@ -380,6 +382,22 @@ func MobileLiveryBeginDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfig
 			common.MobileError(c, http.StatusBadRequest, "无效的提交单 ID")
 			return
 		}
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if c.Request.Body != nil {
+			_ = common.DecodeJSON(c.Request.Body, &req)
+		}
+		var sessID uuid.UUID
+		if s := strings.TrimSpace(req.SessionID); s != "" {
+			parsed, pErr := uuid.Parse(s)
+			if pErr != nil {
+				common.MobileError(c, http.StatusBadRequest, "无效的会话锁 ID")
+				return
+			}
+			sessID = parsed
+		}
+
 		if expired, exErr := checkAndExpireSingleDraft(ctx, pool, garage, subID, uid); exErr != nil {
 			if errors.Is(exErr, pgx.ErrNoRows) {
 				common.MobileError(c, http.StatusNotFound, "草稿不存在")
@@ -390,17 +408,67 @@ func MobileLiveryBeginDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfig
 			return
 		}
 
-		tag, err := pool.Exec(ctx, `
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "开启事务失败")
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		var status, penaltyKind string
+		var targetPackID *uuid.UUID
+		var metaRaw, itemsRaw []byte
+		if err := tx.QueryRow(ctx, `
+			SELECT status, penalty_kind, target_pack_id, meta_json, items_json
+			FROM livery_submissions
+			WHERE id = $1 AND submitter_id = $2
+			FOR UPDATE
+		`, subID, uid).Scan(&status, &penaltyKind, &targetPackID, &metaRaw, &itemsRaw); err != nil {
+			common.MobileError(c, http.StatusNotFound, "草稿不存在")
+			return
+		}
+		if !isSubmissionEditableState(status, penaltyKind, metaRaw, itemsRaw) {
+			common.MobileError(c, http.StatusConflict, "当前状态不可进入编辑")
+			return
+		}
+
+		var meta model.SubmissionMeta
+		_ = json.Unmarshal(metaRaw, &meta)
+		spec := lockTargetSpec{
+			Category:     meta.Category,
+			TargetPackID: targetPackID,
+			SeasonYear:   meta.SeasonYear,
+			Era:          meta.Era,
+			GPID:         meta.GPID,
+			Title:        meta.Title,
+		}
+		var sessPtr *uuid.UUID
+		if sessID != uuid.Nil {
+			sessPtr = &sessID
+		}
+		if _, conflict, aErr := acquireOrRefreshEditLockTx(ctx, tx, uid, sessID, spec, &subID, meta.Title, targetPackID == nil && (meta.Category == "real_regular" || meta.Category == "real_special")); aErr != nil {
+			common.MobileError(c, http.StatusInternalServerError, "检查编辑锁失败")
+			return
+		} else if conflict != nil {
+			common.MobileError(c, http.StatusConflict, conflict.Message)
+			return
+		}
+		_ = sessPtr
+
+		if _, err := tx.Exec(ctx, `
 			UPDATE livery_submissions
 			SET draft_backup_json = jsonb_build_object(
 				'meta', meta_json,
 				'items', items_json,
 				'proofs', proof_images_json
 			)
-			WHERE id = $1 AND submitter_id = $2 AND status IN ('draft', 'rejected_editable')
-		`, subID, uid)
-		if err != nil || tag.RowsAffected() == 0 {
-			common.MobileError(c, http.StatusConflict, "当前状态不可进入编辑")
+			WHERE id = $1 AND submitter_id = $2
+		`, subID, uid); err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "备份编辑快照失败")
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "进入编辑失败")
 			return
 		}
 		c.Status(http.StatusNoContent)
@@ -416,6 +484,12 @@ func MobileLiveryCommitDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfi
 		if err != nil {
 			common.MobileError(c, http.StatusBadRequest, "无效的提交单 ID")
 			return
+		}
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if c.Request.Body != nil {
+			_ = common.DecodeJSON(c.Request.Body, &req)
 		}
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -440,6 +514,13 @@ func MobileLiveryCommitDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfi
 			return
 		}
 		_, _ = tx.Exec(ctx, `UPDATE livery_submissions SET draft_backup_json = NULL WHERE id = $1`, subID)
+		if s := strings.TrimSpace(req.SessionID); s != "" {
+			if sessID, pErr := uuid.Parse(s); pErr == nil {
+				_, _ = tx.Exec(ctx, `DELETE FROM livery_edit_locks WHERE session_id = $1 AND holder_user_id = $2`, sessID, uid)
+			}
+		} else {
+			_, _ = tx.Exec(ctx, `DELETE FROM livery_edit_locks WHERE submission_id = $1 AND holder_user_id = $2`, subID, uid)
+		}
 		if err := tx.Commit(ctx); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "确认保存草稿失败")
 			return
@@ -462,6 +543,12 @@ func MobileLiveryRevertDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfi
 			common.MobileError(c, http.StatusBadRequest, "无效的提交单 ID")
 			return
 		}
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if c.Request.Body != nil {
+			_ = common.DecodeJSON(c.Request.Body, &req)
+		}
 
 		tx, err := pool.Begin(ctx)
 		if err != nil {
@@ -470,14 +557,14 @@ func MobileLiveryRevertDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfi
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
-		var status string
-		var curItemsRaw, curProofsRaw, backupRaw []byte
+		var status, penaltyKind string
+		var curMetaRaw, curItemsRaw, curProofsRaw, backupRaw []byte
 		err = tx.QueryRow(ctx, `
-			SELECT status, items_json, proof_images_json, draft_backup_json
+			SELECT status, penalty_kind, meta_json, items_json, proof_images_json, draft_backup_json
 			FROM livery_submissions
 			WHERE id = $1 AND submitter_id = $2
 			FOR UPDATE
-		`, subID, uid).Scan(&status, &curItemsRaw, &curProofsRaw, &backupRaw)
+		`, subID, uid).Scan(&status, &penaltyKind, &curMetaRaw, &curItemsRaw, &curProofsRaw, &backupRaw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "草稿不存在")
 			return
@@ -486,7 +573,15 @@ func MobileLiveryRevertDraftEdit(pool *pgxpool.Pool, garage *service.GarageConfi
 			common.MobileError(c, http.StatusInternalServerError, "查询草稿失败")
 			return
 		}
-		if len(backupRaw) == 0 || (status != "draft" && status != "rejected_editable") {
+		if s := strings.TrimSpace(req.SessionID); s != "" {
+			if sessID, pErr := uuid.Parse(s); pErr == nil {
+				_, _ = tx.Exec(ctx, `DELETE FROM livery_edit_locks WHERE session_id = $1 AND holder_user_id = $2`, sessID, uid)
+			}
+		} else {
+			_, _ = tx.Exec(ctx, `DELETE FROM livery_edit_locks WHERE submission_id = $1 AND holder_user_id = $2`, subID, uid)
+		}
+		if len(backupRaw) == 0 || !isSubmissionEditableState(status, penaltyKind, curMetaRaw, curItemsRaw) {
+			_ = tx.Commit(ctx)
 			c.Status(http.StatusNoContent)
 			return
 		}

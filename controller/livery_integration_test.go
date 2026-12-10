@@ -184,8 +184,9 @@ func TestLiveryCryptoAndPNGValidation(t *testing.T) {
 	if _, err := service.ProcessAndEncryptLiveryPNG("suit", png2048); err != nil {
 		t.Fatalf("2048x2048 suit should succeed: %v", err)
 	}
-	if _, err := service.ProcessAndEncryptLiveryPNG("helmet_1", proc.PreviewJPEG); err == nil {
-		t.Fatal("JPEG disguised as PNG must be rejected")
+	webpDisguised := []byte("RIFF\x00\x00\x00\x00WEBPfake_payload_data")
+	if _, err := service.ProcessAndEncryptLiveryPNG("helmet_1", webpDisguised); err == nil {
+		t.Fatal("non-PNG/JPG bytes must be rejected")
 	}
 }
 
@@ -470,7 +471,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		t.Fatalf("type=suit should not match pack without suit yet: %s", suitRec.Body.String())
 	}
 
-	// Download twice by same user -> download_count stays 1, check-updates reflects bundle_version=2.
+	// Download twice by same user -> download_count increments on every download (2), check-updates reflects bundle_version=2 & update_note.
 	dl1 := doJSON(t, r, "POST", "/v1/liveries/packs/"+appOut.PackID+"/download", user1Tok, nil)
 	dl2 := doJSON(t, r, "POST", "/v1/liveries/packs/"+appOut.PackID+"/download", user1Tok, nil)
 	if dl1.Code != 200 || dl2.Code != 200 {
@@ -484,7 +485,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		} `json:"items"`
 	}
 	_ = json.Unmarshal(dl2.Body.Bytes(), &dlBody)
-	if dlBody.DownloadCount != 1 || dlBody.BundleVersion != 2 || len(dlBody.Items) != 2 {
+	if dlBody.DownloadCount != 2 || dlBody.BundleVersion != 2 || len(dlBody.Items) != 2 {
 		t.Fatalf("unexpected download state: count=%d ver=%d items=%d", dlBody.DownloadCount, dlBody.BundleVersion, len(dlBody.Items))
 	}
 	// Encrypted production blob fetch succeeds only with auth.
