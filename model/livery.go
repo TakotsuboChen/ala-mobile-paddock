@@ -96,6 +96,15 @@ func SanitizeLiveryTitle(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// NormalizeFictionalTitleKey normalizes fictional livery titles into a case-insensitive single-space key for mutual exclusion.
+func NormalizeFictionalTitleKey(raw string) string {
+	clean := SanitizeLiveryTitle(raw)
+	if clean == "" {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(clean), " "))
+}
+
 // ValidateSubmissionTitle enforces safe title length for fictional liveries.
 func ValidateSubmissionTitle(raw string) (string, string) {
 	clean := SanitizeLiveryTitle(raw)
@@ -148,6 +157,176 @@ func FindCanonicalRealPack(ctx context.Context, q interface {
 		return uuid.Nil, "", 0, false, err
 	}
 	return packID, title, bundleVer, true, nil
+}
+
+// HasOppositeRealEraPack reports whether the opposite era pack already exists in market
+// for the same canonical real classification (year, and gp_id when real_special).
+func HasOppositeRealEraPack(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, category string, seasonYear int16, era int16, gpID *int) (bool, error) {
+	var otherEra int16
+	switch era {
+	case constant.EraGroundEffect:
+		otherEra = constant.EraActiveAero
+	case constant.EraActiveAero:
+		otherEra = constant.EraGroundEffect
+	default:
+		return false, nil
+	}
+	var exists bool
+	switch category {
+	case "real_regular":
+		err := q.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM livery_packs
+				WHERE category = 'real_regular' AND season_year = $1 AND era = $2
+			)
+		`, seasonYear, otherEra).Scan(&exists)
+		return exists, err
+	case "real_special":
+		if gpID == nil || *gpID <= 0 {
+			return false, nil
+		}
+		err := q.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM livery_packs
+				WHERE category = 'real_special' AND season_year = $1 AND gp_id = $2 AND era = $3
+			)
+		`, seasonYear, *gpID, otherEra).Scan(&exists)
+		return exists, err
+	default:
+		return false, nil
+	}
+}
+
+// SyncCanonicalRealEraTitlesTx reconciles canonical real pack titles (and live submissions / search_text)
+// inside a transaction whenever a real pack is published or removed:
+// when both Ground Effect (era=0) and Active Aero (era=1) packs exist for the same year(/GP),
+// both get "（地效）"/"（空力）" suffixes; when only one exists, neither has a suffix.
+func SyncCanonicalRealEraTitlesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	category string,
+	seasonYear *int16,
+	gpName string,
+	gpID *int,
+) error {
+	if (category != "real_regular" && category != "real_special") || seasonYear == nil {
+		return nil
+	}
+	if category == "real_special" && (gpID == nil || *gpID <= 0) {
+		return nil
+	}
+	effGPName := strings.TrimSpace(gpName)
+	if category == "real_special" && effGPName == "" {
+		_, _, _, effGPName, _ = LookupGPCatalogEntry(ctx, tx, *gpID)
+	}
+
+	type packRow struct {
+		id    uuid.UUID
+		era   int16
+		title string
+	}
+	var rows pgx.Rows
+	var err error
+	if category == "real_regular" {
+		rows, err = tx.Query(ctx, `
+			SELECT id, COALESCE(era, -1)::smallint, title
+			FROM livery_packs
+			WHERE category = 'real_regular' AND season_year = $1 AND era IN (0, 1)
+			FOR UPDATE
+		`, *seasonYear)
+	} else {
+		rows, err = tx.Query(ctx, `
+			SELECT id, COALESCE(era, -1)::smallint, title
+			FROM livery_packs
+			WHERE category = 'real_special' AND season_year = $1 AND gp_id = $2 AND era IN (0, 1)
+			FOR UPDATE
+		`, *seasonYear, *gpID)
+	}
+	if err != nil {
+		return err
+	}
+	var list []packRow
+	hasGE := false
+	hasAA := false
+	for rows.Next() {
+		var r packRow
+		if sErr := rows.Scan(&r.id, &r.era, &r.title); sErr == nil && (r.era == 0 || r.era == 1) {
+			list = append(list, r)
+			if r.era == constant.EraGroundEffect {
+				hasGE = true
+			} else if r.era == constant.EraActiveAero {
+				hasAA = true
+			}
+		}
+	}
+	rows.Close()
+	if rErr := rows.Err(); rErr != nil {
+		return rErr
+	}
+
+	bothExist := hasGE && hasAA
+	for _, r := range list {
+		targetTitle := constant.StandardRealTitleWithEraSuffix(category, *seasonYear, effGPName, r.era, bothExist)
+		if targetTitle == "" {
+			continue
+		}
+		if r.title != targetTitle {
+			if _, uErr := tx.Exec(ctx, `
+				UPDATE livery_packs
+				SET title = $2, updated_at = now()
+				WHERE id = $1
+			`, r.id, targetTitle); uErr != nil {
+				return uErr
+			}
+			if sbErr := RebuildPackSearchTextTx(ctx, tx, r.id); sbErr != nil {
+				return sbErr
+			}
+		}
+		_, _ = tx.Exec(ctx, `
+			UPDATE livery_submissions
+			SET meta_json = jsonb_set(meta_json, '{title}', to_jsonb($2::text), true)
+			WHERE target_pack_id = $1
+			  AND status IN ('draft', 'pending', 'claimed', 'publishing', 'rejected_editable', 'approved')
+			  AND COALESCE(meta_json->>'title', '') <> $2
+		`, r.id, targetTitle)
+	}
+
+	// Keep any unapproved new-upload submissions for each era aligned with live market state.
+	for _, eVal := range []int16{constant.EraGroundEffect, constant.EraActiveAero} {
+		oppExist := (eVal == constant.EraGroundEffect && hasAA) || (eVal == constant.EraActiveAero && hasGE)
+		draftTitle := constant.StandardRealTitleWithEraSuffix(category, *seasonYear, effGPName, eVal, oppExist)
+		if draftTitle == "" {
+			continue
+		}
+		if category == "real_regular" {
+			_, _ = tx.Exec(ctx, `
+				UPDATE livery_submissions
+				SET meta_json = jsonb_set(meta_json, '{title}', to_jsonb($4::text), true)
+				WHERE target_pack_id IS NULL
+				  AND status IN ('draft', 'pending', 'claimed', 'rejected_editable')
+				  AND meta_json->>'category' = 'real_regular'
+				  AND (meta_json->>'season_year')::int = $1
+				  AND (meta_json->>'era')::int = $2
+				  AND COALESCE(meta_json->>'title', '') <> $4
+				  AND $3 = $3
+			`, *seasonYear, eVal, oppExist, draftTitle)
+		} else {
+			_, _ = tx.Exec(ctx, `
+				UPDATE livery_submissions
+				SET meta_json = jsonb_set(meta_json, '{title}', to_jsonb($4::text), true)
+				WHERE target_pack_id IS NULL
+				  AND status IN ('draft', 'pending', 'claimed', 'rejected_editable')
+				  AND meta_json->>'category' = 'real_special'
+				  AND (meta_json->>'season_year')::int = $1
+				  AND (meta_json->>'gp_id')::int = $2
+				  AND (meta_json->>'era')::int = $3
+				  AND COALESCE(meta_json->>'title', '') <> $4
+			`, *seasonYear, *gpID, eVal, draftTitle)
+		}
+	}
+	return nil
 }
 
 // ValidateReadyForSubmit verifies all category/completeness rules before transitioning draft -> pending.

@@ -42,11 +42,47 @@ func makeSquareNoisePNG(t *testing.T, edge int) []byte {
 }
 
 func TestNormalizeAndCompressLiveryPNG(t *testing.T) {
-	// Reject non-PNG (JPEG).
-	var jpgBuf bytes.Buffer
-	_ = jpeg.Encode(&jpgBuf, image.NewNRGBA(image.Rect(0, 0, 1024, 1024)), nil)
-	if _, _, _, _, err := NormalizeAndCompressLiveryPNG(jpgBuf.Bytes()); err == nil {
-		t.Fatal("non-PNG input must be rejected")
+	// Reject unsupported format (e.g., WebP/random).
+	fakeWebP := []byte("RIFF\x20\x00\x00\x00WEBPVP8 \x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	if _, _, _, _, err := NormalizeAndCompressLiveryPNG(fakeWebP); err == nil {
+		t.Fatal("unsupported format input must be rejected")
+	}
+
+	// Accept valid JPEG and normalize 512x512 -> 1024x1024 JPEG inside ALIV1.
+	var jpg512 bytes.Buffer
+	_ = jpeg.Encode(&jpg512, image.NewNRGBA(image.Rect(0, 0, 512, 512)), &jpeg.Options{Quality: 90})
+	procJPG, err := ProcessAndEncryptLiveryPNG("helmet_1", jpg512.Bytes())
+	if err != nil {
+		t.Fatalf("JPEG ProcessAndEncryptLiveryPNG failed: %v", err)
+	}
+	plainJPG, jw, jh, err := DecryptAlivContainer(procJPG.EncryptedBox)
+	if err != nil || jw != 1024 || jh != 1024 {
+		t.Fatalf("JPEG ALIV1 round-trip failed: w=%d h=%d err=%v", jw, jh, err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(plainJPG)); err != nil {
+		t.Fatalf("expected native JPEG payload inside ALIV1, decode err=%v", err)
+	}
+
+	// Accept oversized >2MB 2048x2048 JPEG or 1500x1500 JPEG -> <=2MB 2048x2048 JPEG.
+	rng := rand.New(rand.NewSource(99))
+	noisyJpgImg := image.NewNRGBA(image.Rect(0, 0, 2048, 2048))
+	for i := 0; i < len(noisyJpgImg.Pix); i += 4 {
+		noisyJpgImg.Pix[i] = uint8(rng.Intn(256))
+		noisyJpgImg.Pix[i+1] = uint8(rng.Intn(256))
+		noisyJpgImg.Pix[i+2] = uint8(rng.Intn(256))
+		noisyJpgImg.Pix[i+3] = 255
+	}
+	var noisyJpgBuf bytes.Buffer
+	_ = jpeg.Encode(&noisyJpgBuf, noisyJpgImg, &jpeg.Options{Quality: 100})
+	if noisyJpgBuf.Len() <= constant.MaxLiveryFinalPNGBytes {
+		t.Fatalf("expected noisy 2048 JPEG fixture > 2MB, got %d", noisyJpgBuf.Len())
+	}
+	outNoisyJpg, _, njw, njh, err := NormalizeAndCompressLiveryPNG(noisyJpgBuf.Bytes())
+	if err != nil || njw != 2048 || njh != 2048 || len(outNoisyJpg) > constant.MaxLiveryFinalPNGBytes {
+		t.Fatalf("noisy 2048 JPEG normalize failed: w=%d h=%d len=%d err=%v", njw, njh, len(outNoisyJpg), err)
+	}
+	if decJ, err := jpeg.Decode(bytes.NewReader(outNoisyJpg)); err != nil || decJ.Bounds().Dx() != 2048 || decJ.Bounds().Dy() != 2048 {
+		t.Fatalf("normalized noisy JPEG decode mismatch: bounds=%v err=%v", decJ, err)
 	}
 
 	// Reject non-1:1 aspect ratio.

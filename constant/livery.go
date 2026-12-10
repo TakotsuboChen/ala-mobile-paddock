@@ -101,11 +101,11 @@ func SlotLabel(slotType string) string {
 func SlotRequirementLabel(slotType string) string {
 	switch slotType {
 	case "livery":
-		return "车贴（1:1 PNG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
+		return "车贴（1:1 PNG / JPG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
 	case "helmet_1", "helmet_2":
-		return "头盔（1:1 PNG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
+		return "头盔（1:1 PNG / JPG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
 	case "suit":
-		return "赛车服（1:1 PNG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
+		return "赛车服（1:1 PNG / JPG，自动规范为 1024×1024 / 2048×2048，≤2MB）"
 	default:
 		return slotType
 	}
@@ -200,6 +200,25 @@ func StandardRealTitle(category string, year int16, gpName string, _ int16) stri
 	default:
 		return ""
 	}
+}
+
+func RealEraTitleSuffix(era int16) string {
+	switch era {
+	case EraGroundEffect:
+		return "（地效）"
+	case EraActiveAero:
+		return "（空力）"
+	default:
+		return ""
+	}
+}
+
+func StandardRealTitleWithEraSuffix(category string, year int16, gpName string, era int16, includeSuffix bool) string {
+	base := StandardRealTitle(category, year, gpName, era)
+	if !includeSuffix || base == "" {
+		return base
+	}
+	return base + RealEraTitleSuffix(era)
 }
 
 func TeamsForEra(era int16) []LiveryTeamInfo {

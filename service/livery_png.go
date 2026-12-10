@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"sort"
 
@@ -13,26 +14,46 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-// NormalizeAndCompressLiveryPNG strictly validates PNG magic, 1:1 aspect ratio and pixel bounds,
-// normalizes dimensions to 1024x1024 (<=1024) or 2048x2048 (>1024), and guarantees <= 2MB PNG output.
-func NormalizeAndCompressLiveryPNG(raw []byte) (finalPNG []byte, decoded image.Image, width int, height int, err error) {
+func isPNGMagic(raw []byte) bool {
+	return len(raw) >= 8 &&
+		raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47 &&
+		raw[4] == 0x0D && raw[5] == 0x0A && raw[6] == 0x1A && raw[7] == 0x0A
+}
+
+func isJPEGMagic(raw []byte) bool {
+	return len(raw) >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF
+}
+
+// NormalizeAndCompressLiveryPNG strictly validates PNG or JPEG magic, 1:1 aspect ratio and pixel bounds,
+// normalizes dimensions to 1024x1024 (<=1024) or 2048x2048 (>1024), and guarantees <= 2MB canonical output
+// preserving original encoding (PNG -> PNG, JPEG -> JPEG).
+func NormalizeAndCompressLiveryPNG(raw []byte) (finalBytes []byte, decoded image.Image, width int, height int, err error) {
 	if len(raw) < 24 {
-		return nil, nil, 0, 0, errors.New("PNG 文件过小或损坏")
+		return nil, nil, 0, 0, errors.New("图片文件过小或损坏")
 	}
 	if len(raw) > constant.MaxLiveryPNGBytes {
 		return nil, nil, 0, 0, fmt.Errorf("图片体积超过 %dMB 上限", constant.MaxLiveryPNGBytes/(1024*1024))
 	}
-	pngMagic := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
-	if !bytes.HasPrefix(raw, pngMagic) {
-		return nil, nil, 0, 0, errors.New("格式必须为 PNG 图片（禁止 JPG / WebP / TGA 等其他格式）")
+	isPNG := isPNGMagic(raw)
+	isJPG := isJPEGMagic(raw)
+	if !isPNG && !isJPG {
+		return nil, nil, 0, 0, errors.New("格式必须为 PNG 或 JPG 图片（禁止 WebP / TGA 等其他格式）")
 	}
 
-	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("无法解析 PNG 文件头: %w", err)
+	var cfg image.Config
+	if isPNG {
+		cfg, err = png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("无法解析 PNG 文件头: %w", err)
+		}
+	} else {
+		cfg, err = jpeg.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("无法解析 JPG 文件头: %w", err)
+		}
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, nil, 0, 0, errors.New("PNG 图片尺寸无效")
+		return nil, nil, 0, 0, errors.New("图片尺寸无效")
 	}
 	if cfg.Width != cfg.Height {
 		return nil, nil, 0, 0, fmt.Errorf("图片比例必须严格为 1:1 正方形（当前为 %dx%d）", cfg.Width, cfg.Height)
@@ -44,9 +65,17 @@ func NormalizeAndCompressLiveryPNG(raw []byte) (finalPNG []byte, decoded image.I
 		return nil, nil, 0, 0, fmt.Errorf("图片分辨率过大（最大支持 %dx%d）", constant.MaxLiveryInputEdge, constant.MaxLiveryInputEdge)
 	}
 
-	src, err := png.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("PNG 像素解码失败，文件可能已损坏: %w", err)
+	var src image.Image
+	if isPNG {
+		src, err = png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("PNG 像素解码失败，文件可能已损坏: %w", err)
+		}
+	} else {
+		src, err = jpeg.Decode(bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("JPG 像素解码失败，文件可能已损坏: %w", err)
+		}
 	}
 
 	targetEdge := 1024
@@ -60,6 +89,27 @@ func NormalizeAndCompressLiveryPNG(raw []byte) (finalPNG []byte, decoded image.I
 	}
 
 	workImg := scaleSquareNRGBA(src, targetEdge)
+	if isJPG {
+		compressed, cErr := compressToMaxBytesJPEG(workImg, constant.MaxLiveryFinalPNGBytes)
+		if cErr == nil && len(compressed) <= constant.MaxLiveryFinalPNGBytes {
+			return compressed, workImg, targetEdge, targetEdge, nil
+		}
+		if targetEdge > 1024 {
+			work1024 := scaleSquareNRGBA(src, 1024)
+			compressed1024, cErr2 := compressToMaxBytesJPEG(work1024, constant.MaxLiveryFinalPNGBytes)
+			if cErr2 == nil && len(compressed1024) <= constant.MaxLiveryFinalPNGBytes {
+				return compressed1024, work1024, 1024, 1024, nil
+			}
+			if cErr2 != nil {
+				cErr = cErr2
+			}
+		}
+		if cErr != nil {
+			return nil, nil, 0, 0, cErr
+		}
+		return nil, nil, 0, 0, errors.New("JPG 图片细节过于复杂，无法压缩至 2MB 以内")
+	}
+
 	compressed, finalImg, cErr := compressToMaxBytesPNG(workImg, constant.MaxLiveryFinalPNGBytes)
 	if cErr == nil && len(compressed) <= constant.MaxLiveryFinalPNGBytes {
 		return compressed, finalImg, targetEdge, targetEdge, nil
@@ -81,6 +131,25 @@ func NormalizeAndCompressLiveryPNG(raw []byte) (finalPNG []byte, decoded image.I
 		return nil, nil, 0, 0, cErr
 	}
 	return nil, nil, 0, 0, errors.New("图片细节过于复杂，无法压缩至 2MB 以内")
+}
+
+func compressToMaxBytesJPEG(work image.Image, maxBytes int) ([]byte, error) {
+	qualities := []int{95, 92, 88, 84, 78, 72, 65, 55}
+	var lastErr error
+	for _, q := range qualities {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, work, &jpeg.Options{Quality: q}); err != nil {
+			lastErr = err
+			continue
+		}
+		if buf.Len() <= maxBytes {
+			return buf.Bytes(), nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("JPG 压缩后仍超过 %dB", maxBytes)
 }
 
 func scaleSquareNRGBA(src image.Image, edge int) *image.NRGBA {
