@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -813,6 +814,188 @@ func TestNationwidePublishWarmSession_SeedThenFanoutAndGate(t *testing.T) {
 		}
 		if IsPublishWarmupActive() {
 			t.Fatalf("expected IsPublishWarmupActive() false after cancelled CloseAndWait")
+		}
+	})
+}
+
+func TestCDNWarmup_CoreL2AnchorsCanaryRescueAndMetrics(t *testing.T) {
+	t.Run("ECSSubnetISPAndRegionMapsCoverAllSubnets", func(t *testing.T) {
+		for _, sub := range chinaECSSubnets {
+			if _, ok := ecsSubnetISPs[sub]; !ok {
+				t.Fatalf("missing ISP tag in ecsSubnetISPs for subnet %s", sub)
+			}
+			if _, ok := ecsSubnetRegions[sub]; !ok {
+				t.Fatalf("missing region tag in ecsSubnetRegions for subnet %s", sub)
+			}
+		}
+	})
+
+	t.Run("SelectCoreL2AnchorsBalancesISPsAndRegionsAndExcludes43174", func(t *testing.T) {
+		vips := []string{
+			"43.174.246.116", "43.174.247.116",
+			"10.0.0.1", "10.0.0.2", "10.0.0.3", // CT: .1/.2 both SOUTH, .3 is NORTH
+			"10.0.1.1", "10.0.1.2", // CU: EAST, NORTH
+			"10.0.2.1", "10.0.2.2", "10.0.2.3", // CM: .1/.2 both EAST, .3 is WEST
+		}
+		hits := map[string]int{
+			"43.174.246.116": 99, "43.174.247.116": 99,
+			"10.0.0.1": 10, "10.0.0.2": 9, "10.0.0.3": 3,
+			"10.0.1.1": 8, "10.0.1.2": 7,
+			"10.0.2.1": 12, "10.0.2.2": 11, "10.0.2.3": 4,
+		}
+		isps := map[string]map[string]int{
+			"10.0.0.1": {"CT": 10}, "10.0.0.2": {"CT": 9}, "10.0.0.3": {"CT": 3},
+			"10.0.1.1": {"CU": 8}, "10.0.1.2": {"CU": 7},
+			"10.0.2.1": {"CM": 12}, "10.0.2.2": {"CM": 11}, "10.0.2.3": {"CM": 4},
+		}
+		regions := map[string]map[string]map[string]int{
+			"10.0.0.1": {"CT": {"SOUTH": 10}},
+			"10.0.0.2": {"CT": {"SOUTH": 9}},
+			"10.0.0.3": {"CT": {"NORTH": 3}},
+			"10.0.1.1": {"CU": {"EAST": 8}},
+			"10.0.1.2": {"CU": {"NORTH": 7}},
+			"10.0.2.1": {"CM": {"EAST": 12}},
+			"10.0.2.2": {"CM": {"EAST": 11}},
+			"10.0.2.3": {"CM": {"WEST": 4}},
+		}
+		core, edge := SelectCoreL2Anchors(vips, hits, isps, regions, 6)
+		// CT must pick SOUTH (.1) + NORTH (.3), CM must pick EAST (.1) + WEST (.3), never crowding one region!
+		wantCore := []string{"10.0.0.1", "10.0.0.3", "10.0.1.1", "10.0.1.2", "10.0.2.1", "10.0.2.3"}
+		wantEdge := []string{"10.0.0.2", "10.0.2.2"}
+		if strings.Join(core, ",") != strings.Join(wantCore, ",") {
+			t.Fatalf("core=%v want=%v", core, wantCore)
+		}
+		if strings.Join(edge, ",") != strings.Join(wantEdge, ",") {
+			t.Fatalf("edge=%v want=%v", edge, wantEdge)
+		}
+	})
+
+	t.Run("CanarySelectionAndFullGetOnlyRescueScopedAnchorWithCooldown", func(t *testing.T) {
+		previews := []string{"liveries/previews/p1.jpg", "liveries/previews/p2.jpg", "liveries/previews/p3.jpg"}
+		blobs := []string{"liveries/blobs/b1.aliv", "liveries/blobs/b2.aliv", "liveries/blobs/b3.aliv", "liveries/blobs/b4.aliv", "liveries/blobs/b5.aliv", "liveries/blobs/b6.aliv"}
+		sizes := map[string]int64{}
+		for _, b := range blobs {
+			sizes[b] = 16
+		}
+		cCursor := 2
+		canary := selectCanaryKeys(previews, blobs, &cCursor, 2)
+		if len(canary) != 8 || cCursor != 4 {
+			t.Fatalf("expected 8 canary keys and cursor=4, got %v cursor=%d", canary, cCursor)
+		}
+
+		var headSeen atomic.Int32
+		var healthyGets atomic.Int32
+		var badGets atomic.Int32
+		const payload = "0123456789abcdef"
+
+		healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodGet {
+				headSeen.Add(1)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			healthyGets.Add(1)
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer healthySrv.Close()
+
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodGet {
+				headSeen.Add(1)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			badGets.Add(1)
+			if strings.HasSuffix(req.URL.Path, "b5.aliv") {
+				w.Header().Set("EO-Cache-Status", "MISS")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(payload))
+				return
+			}
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer badSrv.Close()
+
+		goodVIP := strings.TrimPrefix(healthySrv.URL, "http://")
+		badVIP := strings.TrimPrefix(badSrv.URL, "http://")
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{goodVIP, badVIP}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://canary-test.takotsubo.invalid",
+			BlobPublicBase: "http://canary-test.takotsubo.invalid",
+			CDNAutoWarm:    true,
+		}
+		vips := map[string][]string{cfg.PublicBase: {goodVIP, badVIP}}
+		lastRescue := make(map[string]time.Time)
+		now := time.Now()
+		c1, f1 := 0, 0
+		summary, err := runCanaryAndRescueOnVIPMap(context.Background(), cfg, previews, blobs, sizes, vips, &c1, &f1, lastRescue, now)
+		if err != nil {
+			t.Fatalf("unexpected canary error: %v", err)
+		}
+		if headSeen.Load() != 0 {
+			t.Fatalf("strict full-GET mode must never issue HEAD requests, got %d", headSeen.Load())
+		}
+		if len(summary.RescuedAnchors) != 1 || summary.RescuedAnchors[0] != badVIP {
+			t.Fatalf("expected only badVIP rescued, got %v", summary.RescuedAnchors)
+		}
+		// Healthy anchor received canary GETs only (<=8), while bad anchor received canary + full rescue (all 8 objects).
+		if healthyGets.Load() >= badGets.Load() || badGets.Load() < int32(len(previews)+len(blobs)) {
+			t.Fatalf("expected scoped rescue on badVIP only: healthyGets=%d badGets=%d", healthyGets.Load(), badGets.Load())
+		}
+		if summary.MissedCount == 0 || summary.FastMissCount+summary.SlowMissCount != summary.MissedCount {
+			t.Fatalf("expected miss TTFB bucketing to match missed count: %+v", summary)
+		}
+
+		// Within cooldown window, same badVIP should NOT trigger a second full rescue storm.
+		summary2, err2 := runCanaryAndRescueOnVIPMap(context.Background(), cfg, previews, blobs, sizes, vips, &c1, &f1, lastRescue, now.Add(15*time.Minute))
+		if err2 != nil {
+			t.Fatalf("unexpected cooldown canary error: %v", err2)
+		}
+		if len(summary2.RescuedAnchors) != 0 {
+			t.Fatalf("expected rescue suppressed by cooldown, got %v", summary2.RescuedAnchors)
+		}
+	})
+
+	t.Run("TruncatedContextReturnsErrorNotSilentDone", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var count atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if count.Add(1) == 1 {
+				cancel()
+			}
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		vip := strings.TrimPrefix(srv.URL, "http://")
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{vip}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://trunc-test.takotsubo.invalid",
+			BlobPublicBase: "http://trunc-test.takotsubo.invalid",
+			CDNAutoWarm:    true,
+		}
+		keys := make([]string, 0, 20)
+		for i := 0; i < 20; i++ {
+			keys = append(keys, fmt.Sprintf("liveries/previews/k%d.jpg", i))
+		}
+		summary, err := runFullGetWarmupOnVIPs(ctx, cfg, keys, map[string][]string{cfg.PublicBase: {vip}}, 0)
+		if err == nil || !summary.Truncated {
+			t.Fatalf("expected truncated error on cancelled context, got summary=%+v err=%v", summary, err)
 		}
 	})
 }

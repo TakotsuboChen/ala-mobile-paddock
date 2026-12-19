@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -27,7 +28,15 @@ const (
 	warmupRequestBodyLimit  = 16 * 1024 * 1024
 	warmupVIPCacheTTL       = 10 * time.Minute
 	warmupKeepAliveInterval = 2 * time.Hour
-	warmupBlobKeepWarmMax   = 240
+	warmupCanaryInterval    = 15 * time.Minute
+	warmupCoreFullInterval  = 6 * time.Hour
+	warmupCoreVIPCount      = 6
+	warmupCanaryPerKind     = 2
+	warmupCanarySlowTTFB    = 600 * time.Millisecond
+	warmupFastMissThreshold = 450 * time.Millisecond
+	warmupRescueCooldown    = 30 * time.Minute
+	warmupCoreFullMaxBytes  = int64(2) * 1024 * 1024 * 1024
+	warmupBlobKeepWarmMax   = 0 // 0 = no hard cap; large libraries rotate cleanly via byte-budget cursor
 	warmupBootDelay         = 8 * time.Second
 )
 
@@ -122,8 +131,83 @@ func waitGlobalWarmupPace(ctx context.Context) error {
 }
 
 type cachedHostVIPs struct {
-	vips      []string
-	expiresAt time.Time
+	vips         []string
+	hitCounts    map[string]int
+	ispCounts    map[string]map[string]int
+	regionCounts map[string]map[string]map[string]int // vip -> isp -> region -> count
+	expiresAt    time.Time
+}
+
+var ecsSubnetRegions = map[string]string{
+	"106.38.1.1/24": "NORTH", "123.125.114.1/24": "NORTH", "221.130.33.1/24": "NORTH", "111.13.1.1/24": "NORTH", "166.111.4.1/24": "NORTH",
+	"117.121.1.1/24": "NORTH", "125.39.1.1/24": "NORTH", "211.137.160.1/24": "NORTH",
+	"121.28.1.1/24": "NORTH", "110.249.1.1/24": "NORTH", "211.138.1.1/24": "NORTH",
+	"183.184.1.1/24": "NORTH", "221.204.1.1/24": "NORTH", "211.138.106.1/24": "NORTH",
+	"1.180.1.1/24": "NORTH", "110.16.1.1/24": "NORTH", "211.138.90.1/24": "NORTH",
+	"119.112.1.1/24": "NORTH", "113.224.1.1/24": "NORTH", "211.137.32.1/24": "NORTH",
+	"59.72.1.1/24": "NORTH", "122.138.1.1/24": "NORTH", "211.137.192.1/24": "NORTH",
+	"219.147.1.1/24": "NORTH", "112.100.1.1/24": "NORTH", "211.137.240.1/24": "NORTH",
+	"101.80.1.1/24": "EAST", "112.64.1.1/24": "EAST", "117.131.1.1/24": "EAST",
+	"58.213.1.1/24": "EAST", "153.3.1.1/24": "EAST", "221.178.1.1/24": "EAST",
+	"60.191.1.1/24": "EAST", "101.68.1.1/24": "EAST", "211.138.120.1/24": "EAST",
+	"61.190.1.1/24": "EAST", "112.26.1.1/24": "EAST", "211.138.180.1/24": "EAST",
+	"110.84.1.1/24": "EAST", "112.111.1.1/24": "EAST", "211.143.140.1/24": "EAST",
+	"59.52.1.1/24": "EAST", "58.17.1.1/24": "EAST", "211.141.90.1/24": "EAST",
+	"119.167.1.1/24": "EAST", "123.129.1.1/24": "EAST", "112.53.1.1/24": "EAST",
+	"61.163.1.1/24": "SOUTH", "123.52.1.1/24": "SOUTH", "211.138.24.1/24": "SOUTH",
+	"59.175.1.1/24": "SOUTH", "113.57.1.1/24": "SOUTH", "211.137.58.1/24": "SOUTH",
+	"113.240.66.1/24": "SOUTH", "58.20.1.1/24": "SOUTH", "111.8.1.1/24": "SOUTH",
+	"14.18.1.1/24": "SOUTH", "112.90.1.1/24": "SOUTH", "120.196.165.1/24": "SOUTH",
+	"113.116.1.1/24": "SOUTH", "210.21.196.1/24": "SOUTH",
+	"116.10.1.1/24": "SOUTH", "113.15.1.1/24": "SOUTH", "211.138.245.1/24": "SOUTH",
+	"124.225.1.1/24": "SOUTH", "221.176.120.1/24": "SOUTH",
+	"113.250.1.1/24": "WEST", "113.204.1.1/24": "WEST", "211.139.20.1/24": "WEST",
+	"182.148.1.1/24": "WEST", "119.6.1.1/24": "WEST", "218.200.1.1/24": "WEST",
+	"58.16.1.1/24": "WEST", "211.139.0.1/24": "WEST",
+	"116.52.1.1/24": "WEST", "211.139.29.1/24": "WEST",
+	"113.140.1.1/24": "WEST", "124.115.1.1/24": "WEST", "211.137.130.1/24": "WEST",
+	"61.178.1.1/24": "WEST", "125.74.1.1/24": "WEST",
+	"124.117.200.1/24": "WEST", "218.202.152.1/24": "WEST",
+	"222.164.1.1/24": "WEST", "125.72.1.1/24": "WEST", "219.243.200.1/24": "WEST",
+	"114.114.114.114/24": "OTHER", "120.236.1.1/24": "SOUTH",
+	"183.60.1.1/24": "SOUTH", "180.168.1.1/24": "EAST", "114.242.1.1/24": "NORTH",
+	"180.101.1.1/24": "EAST", "223.95.1.1/24": "EAST",
+}
+
+var ecsSubnetISPs = map[string]string{
+	"106.38.1.1/24": "CT", "123.125.114.1/24": "CU", "221.130.33.1/24": "CM", "111.13.1.1/24": "CM", "166.111.4.1/24": "OTHER",
+	"117.121.1.1/24": "CT", "125.39.1.1/24": "CU", "211.137.160.1/24": "CM",
+	"121.28.1.1/24": "CT", "110.249.1.1/24": "CU", "211.138.1.1/24": "CM",
+	"183.184.1.1/24": "CT", "221.204.1.1/24": "CU", "211.138.106.1/24": "CM",
+	"1.180.1.1/24": "CT", "110.16.1.1/24": "CU", "211.138.90.1/24": "CM",
+	"119.112.1.1/24": "CT", "113.224.1.1/24": "CU", "211.137.32.1/24": "CM",
+	"59.72.1.1/24": "OTHER", "122.138.1.1/24": "CU", "211.137.192.1/24": "CM",
+	"219.147.1.1/24": "CT", "112.100.1.1/24": "CU", "211.137.240.1/24": "CM",
+	"101.80.1.1/24": "CT", "112.64.1.1/24": "CU", "117.131.1.1/24": "CM",
+	"58.213.1.1/24": "CT", "153.3.1.1/24": "CU", "221.178.1.1/24": "CM",
+	"60.191.1.1/24": "CT", "101.68.1.1/24": "CU", "211.138.120.1/24": "CM",
+	"61.190.1.1/24": "CT", "112.26.1.1/24": "CU", "211.138.180.1/24": "CM",
+	"110.84.1.1/24": "CT", "112.111.1.1/24": "CU", "211.143.140.1/24": "CM",
+	"59.52.1.1/24": "CT", "58.17.1.1/24": "CU", "211.141.90.1/24": "CM",
+	"119.167.1.1/24": "CT", "123.129.1.1/24": "CU", "112.53.1.1/24": "CM",
+	"61.163.1.1/24": "CT", "123.52.1.1/24": "CU", "211.138.24.1/24": "CM",
+	"59.175.1.1/24": "CT", "113.57.1.1/24": "CU", "211.137.58.1/24": "CM",
+	"113.240.66.1/24": "CT", "58.20.1.1/24": "CU", "111.8.1.1/24": "CM",
+	"14.18.1.1/24": "CT", "112.90.1.1/24": "CU", "120.196.165.1/24": "CM",
+	"113.116.1.1/24": "CT", "210.21.196.1/24": "CU",
+	"116.10.1.1/24": "CT", "113.15.1.1/24": "CU", "211.138.245.1/24": "CM",
+	"124.225.1.1/24": "CT", "221.176.120.1/24": "CM",
+	"113.250.1.1/24": "CT", "113.204.1.1/24": "CU", "211.139.20.1/24": "CM",
+	"182.148.1.1/24": "CT", "119.6.1.1/24": "CU", "218.200.1.1/24": "CM",
+	"58.16.1.1/24": "CT", "211.139.0.1/24": "CM",
+	"116.52.1.1/24": "CT", "211.139.29.1/24": "CM",
+	"113.140.1.1/24": "CT", "124.115.1.1/24": "CU", "211.137.130.1/24": "CM",
+	"61.178.1.1/24": "CT", "125.74.1.1/24": "CU",
+	"124.117.200.1/24": "CT", "218.202.152.1/24": "CM",
+	"222.164.1.1/24": "CT", "125.72.1.1/24": "CT", "219.243.200.1/24": "CT",
+	"114.114.114.114/24": "OTHER", "120.236.1.1/24": "CM",
+	"183.60.1.1/24": "CT", "180.168.1.1/24": "CT", "114.242.1.1/24": "CT",
+	"180.101.1.1/24": "CT", "223.95.1.1/24": "CM",
 }
 
 // Representative China mainland telecom/unicom/mobile/EDU/CBN /24 subnets for AliDNS + DNSPod ECS edge VIP discovery.
@@ -397,26 +481,37 @@ func PrioritizePublishWarmupKeys(coverKey string, keys []string) []string {
 
 // DiscoverCDNVIPs discovers regional China CDN edge VIPs via AliDNS DoH EDNS-Client-Subnet, with DNS fallback.
 func DiscoverCDNVIPs(ctx context.Context, cdnHost string) ([]string, error) {
+	ent, err := discoverCDNVIPDetails(ctx, cdnHost)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string(nil), ent.vips...), nil
+}
+
+func discoverCDNVIPDetails(ctx context.Context, cdnHost string) (cachedHostVIPs, error) {
 	hostOnly := strings.TrimSpace(cdnHost)
 	if h, _, err := net.SplitHostPort(hostOnly); err == nil {
 		hostOnly = h
 	}
 	if hostOnly == "" {
-		return nil, errors.New("CDN 主机名为空")
+		return cachedHostVIPs{}, errors.New("CDN 主机名为空")
 	}
 	if net.ParseIP(hostOnly) != nil {
-		return []string{cdnHost}, nil
+		return cachedHostVIPs{vips: []string{cdnHost}}, nil
 	}
 
 	cdnVIPCacheMu.Lock()
 	if ent, ok := cdnVIPCache[hostOnly]; ok && time.Now().Before(ent.expiresAt) && len(ent.vips) > 0 {
-		out := append([]string(nil), ent.vips...)
+		out := cloneCachedHostVIPs(ent)
 		cdnVIPCacheMu.Unlock()
 		return out, nil
 	}
 	cdnVIPCacheMu.Unlock()
 
 	var vips []string
+	var hitCounts map[string]int
+	var ispCounts map[string]map[string]int
+	var regionCounts map[string]map[string]map[string]int
 	var err error
 	warmupPaceCfgMu.Lock()
 	override := ecsResolveURLOverride
@@ -424,7 +519,7 @@ func DiscoverCDNVIPs(ctx context.Context, cdnHost string) ([]string, error) {
 	if override != nil {
 		vips, err = override(ctx, hostOnly)
 	} else {
-		vips, err = queryAliDNSECSVIPs(ctx, hostOnly)
+		vips, hitCounts, ispCounts, regionCounts, err = queryAliDNSECSVIPsWithStats(ctx, hostOnly)
 		// Always merge local resolver IPs so the VPS host's own nearby edge VIP is guaranteed included.
 		localCtx, localCancel := context.WithTimeout(ctx, 1*time.Second)
 		addrs, lErr := net.DefaultResolver.LookupIPAddr(localCtx, hostOnly)
@@ -432,7 +527,12 @@ func DiscoverCDNVIPs(ctx context.Context, cdnHost string) ([]string, error) {
 		if lErr == nil {
 			for _, a := range addrs {
 				if v4 := a.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
-					vips = appendUniqueVIP(vips, v4.String())
+					ipStr := v4.String()
+					vips = appendUniqueVIP(vips, ipStr)
+					if hitCounts == nil {
+						hitCounts = make(map[string]int)
+					}
+					hitCounts[ipStr]++
 				}
 			}
 		} else if err == nil && len(vips) == 0 {
@@ -443,16 +543,226 @@ func DiscoverCDNVIPs(ctx context.Context, cdnHost string) ([]string, error) {
 		}
 	}
 	if len(vips) == 0 {
-		return nil, fmt.Errorf("未发现 %s 的任何边缘节点 IP: %w", hostOnly, err)
+		return cachedHostVIPs{}, fmt.Errorf("未发现 %s 的任何边缘节点 IP: %w", hostOnly, err)
 	}
 
-	cdnVIPCacheMu.Lock()
-	cdnVIPCache[hostOnly] = cachedHostVIPs{
-		vips:      append([]string(nil), vips...),
-		expiresAt: time.Now().Add(warmupVIPCacheTTL),
+	ent := cachedHostVIPs{
+		vips:         append([]string(nil), vips...),
+		hitCounts:    hitCounts,
+		ispCounts:    ispCounts,
+		regionCounts: regionCounts,
+		expiresAt:    time.Now().Add(warmupVIPCacheTTL),
 	}
+	cdnVIPCacheMu.Lock()
+	cdnVIPCache[hostOnly] = cloneCachedHostVIPs(ent)
 	cdnVIPCacheMu.Unlock()
-	return vips, nil
+	return ent, nil
+}
+
+func cloneCachedHostVIPs(src cachedHostVIPs) cachedHostVIPs {
+	out := cachedHostVIPs{
+		vips:      append([]string(nil), src.vips...),
+		expiresAt: src.expiresAt,
+	}
+	if len(src.hitCounts) > 0 {
+		out.hitCounts = make(map[string]int, len(src.hitCounts))
+		for k, v := range src.hitCounts {
+			out.hitCounts[k] = v
+		}
+	}
+	if len(src.ispCounts) > 0 {
+		out.ispCounts = make(map[string]map[string]int, len(src.ispCounts))
+		for k, inner := range src.ispCounts {
+			cp := make(map[string]int, len(inner))
+			for isp, cnt := range inner {
+				cp[isp] = cnt
+			}
+			out.ispCounts[k] = cp
+		}
+	}
+	if len(src.regionCounts) > 0 {
+		out.regionCounts = make(map[string]map[string]map[string]int, len(src.regionCounts))
+		for vip, byISP := range src.regionCounts {
+			cpISP := make(map[string]map[string]int, len(byISP))
+			for isp, byReg := range byISP {
+				cpReg := make(map[string]int, len(byReg))
+				for reg, cnt := range byReg {
+					cpReg[reg] = cnt
+				}
+				cpISP[isp] = cpReg
+			}
+			out.regionCounts[vip] = cpISP
+		}
+	}
+	return out
+}
+
+func isDeprioritizedAnycastVIP(vip string) bool {
+	hostOnly := strings.TrimSpace(vip)
+	if h, _, err := net.SplitHostPort(hostOnly); err == nil {
+		hostOnly = h
+	}
+	return strings.HasPrefix(hostOnly, "43.174.")
+}
+
+func dominantRegionForVIPISP(vip, isp string, regionCounts map[string]map[string]map[string]int) string {
+	if regionCounts == nil {
+		return ""
+	}
+	byReg := regionCounts[vip][isp]
+	bestReg := ""
+	bestCnt := 0
+	for reg, cnt := range byReg {
+		if reg == "" || reg == "OTHER" {
+			continue
+		}
+		if cnt > bestCnt || (cnt == bestCnt && (bestReg == "" || reg < bestReg)) {
+			bestReg = reg
+			bestCnt = cnt
+		}
+	}
+	return bestReg
+}
+
+// SelectCoreL2Anchors excludes 43.174.* overseas/public Anycast VIPs and picks up to maxCore
+// orthogonal mainland unicast anchors covering CT, CU, and CM across distinct macro-regions first.
+func SelectCoreL2Anchors(
+	vips []string,
+	hitCounts map[string]int,
+	ispCounts map[string]map[string]int,
+	regionCounts map[string]map[string]map[string]int,
+	maxCore int,
+) (core []string, edge []string) {
+	if maxCore <= 0 {
+		maxCore = warmupCoreVIPCount
+	}
+	candidates := make([]string, 0, len(vips))
+	seen := make(map[string]struct{}, len(vips))
+	for _, v := range vips {
+		clean := strings.TrimSpace(v)
+		if clean == "" || isDeprioritizedAnycastVIP(clean) {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		candidates = append(candidates, clean)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if len(candidates) <= maxCore {
+		slices.Sort(candidates)
+		return candidates, nil
+	}
+
+	chosen := make(map[string]struct{}, maxCore)
+	perISP := max(1, maxCore/3)
+	for _, isp := range []string{"CT", "CU", "CM"} {
+		ranked := make([]string, 0, len(candidates))
+		for _, v := range candidates {
+			if _, ok := chosen[v]; ok {
+				continue
+			}
+			if ispCounts != nil && ispCounts[v][isp] > 0 {
+				ranked = append(ranked, v)
+			}
+		}
+		slices.SortFunc(ranked, func(a, b string) int {
+			ai := ispCounts[a][isp]
+			bi := ispCounts[b][isp]
+			if ai != bi {
+				return bi - ai
+			}
+			ah := hitCounts[a]
+			bh := hitCounts[b]
+			if ah != bh {
+				return bh - ah
+			}
+			return strings.Compare(a, b)
+		})
+
+		pickedForISP := 0
+		usedRegionsForISP := make(map[string]bool)
+		// Pass 1: maximize macro-region diversity within each carrier so anchors don't cluster in one L2 pool.
+		for _, v := range ranked {
+			if pickedForISP >= perISP || len(core) >= maxCore {
+				break
+			}
+			reg := dominantRegionForVIPISP(v, isp, regionCounts)
+			if reg != "" && usedRegionsForISP[reg] {
+				continue
+			}
+			core = append(core, v)
+			chosen[v] = struct{}{}
+			pickedForISP++
+			if reg != "" {
+				usedRegionsForISP[reg] = true
+			}
+		}
+		// Pass 2: if fewer distinct regions exist for this carrier, fill its remaining quota by weight.
+		for _, v := range ranked {
+			if pickedForISP >= perISP || len(core) >= maxCore {
+				break
+			}
+			if _, ok := chosen[v]; ok {
+				continue
+			}
+			core = append(core, v)
+			chosen[v] = struct{}{}
+			pickedForISP++
+		}
+	}
+
+	remaining := make([]string, 0, len(candidates)-len(chosen))
+	for _, v := range candidates {
+		if _, ok := chosen[v]; !ok {
+			remaining = append(remaining, v)
+		}
+	}
+	if len(hitCounts) > 0 {
+		slices.SortFunc(remaining, func(a, b string) int {
+			ah := hitCounts[a]
+			bh := hitCounts[b]
+			if ah != bh {
+				return bh - ah
+			}
+			return strings.Compare(a, b)
+		})
+	}
+	for _, v := range remaining {
+		if len(core) < maxCore {
+			core = append(core, v)
+		} else {
+			edge = append(edge, v)
+		}
+	}
+	slices.Sort(core)
+	slices.Sort(edge)
+	return core, edge
+}
+
+// SelectCoreAndEdgeVIPs preserves backwards-compatible signature while delegating to region-aware L2 anchor selection.
+func SelectCoreAndEdgeVIPs(vips []string, hitCounts map[string]int, ispCounts map[string]map[string]int, maxCore int) (core []string, edge []string) {
+	return SelectCoreL2Anchors(vips, hitCounts, ispCounts, nil, maxCore)
+}
+
+// DiscoverCoreAndEdgeVIPs resolves mainland unicast VIPs split into ISP+region-orthogonal core L2 anchors and remaining edge VIPs.
+func DiscoverCoreAndEdgeVIPs(ctx context.Context, cdnHost string, maxCore int) (core []string, edge []string, err error) {
+	ent, err := discoverCDNVIPDetails(ctx, cdnHost)
+	if err != nil {
+		return nil, nil, err
+	}
+	core, edge = SelectCoreL2Anchors(ent.vips, ent.hitCounts, ent.ispCounts, ent.regionCounts, maxCore)
+	if len(core) == 0 && len(ent.vips) > 0 {
+		clean := append([]string(nil), ent.vips...)
+		if maxCore > 0 && len(clean) > maxCore {
+			return clean[:maxCore], clean[maxCore:], nil
+		}
+		return clean, nil, nil
+	}
+	return core, edge, nil
 }
 
 func appendUniqueVIP(dst []string, vip string) []string {
@@ -469,16 +779,32 @@ var ecsDohTemplates = []string{
 }
 
 func queryAliDNSECSVIPs(ctx context.Context, host string) ([]string, error) {
+	vips, _, _, _, err := queryAliDNSECSVIPsWithStats(ctx, host)
+	return vips, err
+}
+
+func queryAliDNSECSVIPsWithStats(ctx context.Context, host string) ([]string, map[string]int, map[string]map[string]int, map[string]map[string]map[string]int, error) {
 	var mu sync.Mutex
 	seen := make(map[string]struct{})
+	hitCounts := make(map[string]int)
+	ispCounts := make(map[string]map[string]int)
+	regionCounts := make(map[string]map[string]map[string]int)
 	vips := make([]string, 0, len(chinaECSSubnets))
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 12)
 	for _, ecs := range chinaECSSubnets {
+		isp := ecsSubnetISPs[ecs]
+		if isp == "" {
+			isp = "OTHER"
+		}
+		reg := ecsSubnetRegions[ecs]
+		if reg == "" {
+			reg = "OTHER"
+		}
 		for _, tmpl := range ecsDohTemplates {
 			wg.Add(1)
-			go func(subnet, resolverTmpl string) {
+			go func(subnet, carrier, region, resolverTmpl string) {
 				defer wg.Done()
 				select {
 				case sem <- struct{}{}:
@@ -497,17 +823,29 @@ func queryAliDNSECSVIPs(ctx context.Context, host string) ([]string, error) {
 						seen[ipStr] = struct{}{}
 						vips = append(vips, ipStr)
 					}
+					hitCounts[ipStr]++
+					if ispCounts[ipStr] == nil {
+						ispCounts[ipStr] = make(map[string]int)
+					}
+					ispCounts[ipStr][carrier]++
+					if regionCounts[ipStr] == nil {
+						regionCounts[ipStr] = make(map[string]map[string]int)
+					}
+					if regionCounts[ipStr][carrier] == nil {
+						regionCounts[ipStr][carrier] = make(map[string]int)
+					}
+					regionCounts[ipStr][carrier][region]++
 				}
 				mu.Unlock()
-			}(ecs, tmpl)
+			}(ecs, isp, reg, tmpl)
 		}
 	}
 	wg.Wait()
 	slices.Sort(vips)
 	if len(vips) == 0 {
-		return nil, errors.New("AliDNS/DNSPod ECS 未返回 A 记录")
+		return nil, nil, nil, nil, errors.New("AliDNS/DNSPod ECS 未返回 A 记录")
 	}
-	return vips, nil
+	return vips, hitCounts, ispCounts, regionCounts, nil
 }
 
 func fetchDoHECSOne(ctx context.Context, resolverTmpl, host, subnet string) []string {
@@ -610,11 +948,24 @@ type warmupProbeTarget struct {
 }
 
 type warmupBatchSummary struct {
-	VIPCount int
-	Total    int
-	HITCount int
-	Warmed   int
-	Failed   int
+	VIPCount       int
+	VIPs           []string
+	KeyCount       int
+	Total          int
+	Done           int
+	HITCount       int
+	MissedCount    int
+	FastMissCount  int // MISS with TTFB < 450ms (likely absorbed by domestic L2 shield)
+	SlowMissCount  int // MISS with TTFB >= 450ms (likely crossed Pacific to R2)
+	MissTTFBTotal  time.Duration
+	SlowHITVIPs    []string // VIPs where HIT or MISS crossed slow TTFB threshold during canary checks
+	MissedVIPs     []string
+	Warmed         int
+	Deferred       int
+	Failed         int
+	BytesFetched   int64
+	Truncated      bool
+	RescuedAnchors []string
 }
 
 // coreShieldSubnets picks 3 distinct ISP/region VIPs to rapidly pre-heat EdgeOne's shared L2 origin shield.
@@ -1709,6 +2060,7 @@ func runWarmupOrderedKeys(
 	}
 
 	summary.VIPCount = len(uniqueVIPs)
+	summary.KeyCount = len(ordered)
 	summary.Total = len(targets)
 	if len(targets) == 0 {
 		return summary, nil
@@ -1736,6 +2088,7 @@ func runWarmupOrderedKeys(
 				mu.Unlock()
 				if alreadyDead {
 					mu.Lock()
+					summary.Done++
 					summary.Failed++
 					mu.Unlock()
 					if onStep != nil {
@@ -1751,6 +2104,7 @@ func runWarmupOrderedKeys(
 				mu.Unlock()
 				if alreadyDead {
 					mu.Lock()
+					summary.Done++
 					summary.Failed++
 					mu.Unlock()
 					if onStep != nil {
@@ -1759,8 +2113,13 @@ func runWarmupOrderedKeys(
 					continue
 				}
 				entry := clients[vk]
-				alreadyHIT, pErr := warmSingleVIPURL(ctx, entry, t.url)
+				alreadyHIT, fetched, pErr := warmSingleVIPURLWithBytes(ctx, entry, t.url, 3)
+				if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+					return
+				}
 				mu.Lock()
+				summary.Done++
+				summary.BytesFetched += fetched
 				if pErr != nil {
 					summary.Failed++
 					if summary.VIPCount >= 6 && !strings.Contains(pErr.Error(), "429") {
@@ -1774,6 +2133,7 @@ func runWarmupOrderedKeys(
 					if alreadyHIT {
 						summary.HITCount++
 					} else {
+						summary.MissedCount++
 						summary.Warmed++
 					}
 				}
@@ -1785,22 +2145,44 @@ func runWarmupOrderedKeys(
 		}()
 	}
 	wg.Wait()
+	if summary.Done < summary.Total || ctx.Err() != nil {
+		summary.Truncated = true
+		if err := ctx.Err(); err != nil {
+			return summary, fmt.Errorf("CDN 预热未完成 (%d/%d): %w", summary.Done, summary.Total, err)
+		}
+	}
 	return summary, nil
 }
 
 func warmSingleVIPURL(ctx context.Context, entry *vipHTTPClientEntry, rawURL string) (bool, error) {
-	return warmSingleVIPURLWithAttempts(ctx, entry, rawURL, 3)
+	hit, _, _, err := warmSingleVIPURLWithMetrics(ctx, entry, rawURL, 3)
+	return hit, err
 }
 
 func warmSingleVIPURLWithAttempts(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (bool, error) {
+	hit, _, _, err := warmSingleVIPURLWithMetrics(ctx, entry, rawURL, maxAttempts)
+	return hit, err
+}
+
+func warmSingleVIPURLWithBytes(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (bool, int64, error) {
+	hit, fetched, _, err := warmSingleVIPURLWithMetrics(ctx, entry, rawURL, maxAttempts)
+	return hit, fetched, err
+}
+
+// warmSingleVIPURLWithMetrics performs a full GET read to EOF (verifying Content-Length) and measures
+// server TTFB excluding DNS/TCP/TLS setup via httptrace so fast domestic L2 MISSes can be distinguished
+// from slow cross-Pacific R2 origin pulls.
+func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (bool, int64, time.Duration, error) {
 	if entry == nil {
-		return false, errors.New("VIP 客户端未就绪")
+		return false, 0, 0, errors.New("VIP 客户端未就绪")
 	}
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	var lastStatus int
+	var totalBytes int64
+	var lastTTFB time.Duration
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			baseDelay := getWarmupRetryDelay()
@@ -1812,28 +2194,44 @@ func warmSingleVIPURLWithAttempts(ctx context.Context, entry *vipHTTPClientEntry
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return false, ctx.Err()
+				return false, totalBytes, lastTTFB, ctx.Err()
 			case <-timer.C:
 			}
 			if err := waitGlobalWarmupPace(ctx); err != nil {
-				return false, err
+				return false, totalBytes, lastTTFB, err
 			}
 		}
 		lastStatus = 0
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		var wroteAt, firstByteAt time.Time
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) {
+				wroteAt = time.Now()
+			},
+			GotFirstResponseByte: func() {
+				firstByteAt = time.Now()
+			},
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, rawURL, nil)
 		if err != nil {
-			return false, err
+			return false, totalBytes, lastTTFB, err
 		}
 		req.Header.Set("User-Agent", "Paddock-CDN-Warmer/1.0")
+		reqStart := time.Now()
 		resp, err := entry.client.Do(req)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
-				return false, ctx.Err()
+				return false, totalBytes, lastTTFB, ctx.Err()
 			}
 			continue
 		}
+		if !firstByteAt.IsZero() && !wroteAt.IsZero() && !firstByteAt.Before(wroteAt) {
+			lastTTFB = firstByteAt.Sub(wroteAt)
+		} else {
+			lastTTFB = time.Since(reqStart)
+		}
 		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, warmupRequestBodyLimit))
+		totalBytes += n
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -1847,7 +2245,7 @@ func warmSingleVIPURLWithAttempts(ctx context.Context, entry *vipHTTPClientEntry
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return false, fmt.Errorf("HTTP %d", resp.StatusCode)
+			return false, totalBytes, lastTTFB, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		if readErr != nil {
 			lastErr = readErr
@@ -1859,12 +2257,12 @@ func warmSingleVIPURLWithAttempts(ctx context.Context, entry *vipHTTPClientEntry
 		}
 		eoStatus := strings.ToUpper(strings.TrimSpace(resp.Header.Get("EO-Cache-Status")))
 		xCache := strings.ToUpper(strings.TrimSpace(resp.Header.Get("X-Cache")))
-		return eoStatus == "HIT" || strings.HasPrefix(xCache, "HIT"), nil
+		return eoStatus == "HIT" || strings.HasPrefix(xCache, "HIT"), totalBytes, lastTTFB, nil
 	}
 	if lastErr != nil {
-		return false, lastErr
+		return false, totalBytes, lastTTFB, lastErr
 	}
-	return false, errors.New("CDN 预热重试耗尽")
+	return false, totalBytes, lastTTFB, errors.New("CDN 预热重试耗尽")
 }
 
 // QueryPublishedR2Keys lists all published R2 cover, slot preview, and optionally .aliv blob keys from Postgres.
@@ -2180,6 +2578,546 @@ func EnqueueLiveryPublishWarmupWithCover(pool *pgxpool.Pool, coverKey string, ke
 	}()
 }
 
+// waitWhilePublishOrManualActive yields keep-warm requests immediately whenever an approval
+// publishing gate or manual full-library warmup is active so EdgeOne rate quota is never contested.
+func waitWhilePublishOrManualActive(ctx context.Context) error {
+	for IsPublishWarmupActive() || LiveryCDNWarmup.Status().Running {
+		timer := time.NewTimer(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+// runFullGetWarmupOnVIPs executes strictly full GET reads to EOF (never HEAD or Range) against
+// explicit per-base VIP lists, tracking fast_miss (<450ms, domestic L2 absorbed) vs slow_miss (>=450ms,
+// likely cross-Pacific R2 origin pull) and slow HIT outliers to detect partial/evicted caches.
+func runFullGetWarmupOnVIPs(
+	ctx context.Context,
+	cfg *LiveryStorageConfig,
+	ordered []string,
+	vipsByBase map[string][]string,
+	slowTTFBThreshold time.Duration,
+) (warmupBatchSummary, error) {
+	var summary warmupBatchSummary
+	if cfg == nil || cfg.Mode != LiveryStorageModeR2 {
+		return summary, errors.New("未启用涂装 R2 存储模式")
+	}
+	if len(ordered) == 0 {
+		return summary, nil
+	}
+
+	previewBase := cfg.EffectivePreviewBase()
+	blobBase := cfg.EffectiveBlobBase()
+	clients := make(map[string]*vipHTTPClientEntry)
+	uniqueVIPs := make([]string, 0)
+	uniqueSet := make(map[string]struct{})
+	defer func() {
+		for _, c := range clients {
+			c.transport.CloseIdleConnections()
+		}
+	}()
+
+	var targets []warmupProbeTarget
+	now := time.Now()
+	for _, k := range ordered {
+		base := previewBase
+		signed := false
+		if isLiveryBlobKey(k) {
+			if blobBase == "" {
+				continue
+			}
+			base = blobBase
+			signed = cfg.CDNAuth.Type != CDNAuthNone && cfg.CDNAuth.SecretKey != ""
+		} else if previewBase == "" {
+			continue
+		}
+		vips := vipsByBase[base]
+		if len(vips) == 0 {
+			continue
+		}
+		rawURL := base + "/" + encodeObjectPath(k)
+		if signed {
+			rawURL = SignCDNDownloadURL(rawURL, cfg.CDNAuth, now)
+		}
+		for _, vip := range vips {
+			if _, ok := uniqueSet[vip]; !ok {
+				uniqueSet[vip] = struct{}{}
+				uniqueVIPs = append(uniqueVIPs, vip)
+			}
+			ck := base + "|" + vip
+			if _, ok := clients[ck]; !ok {
+				if entry, cErr := newPinnedVIPClient(base, vip); cErr == nil {
+					clients[ck] = entry
+				}
+			}
+			if _, ok := clients[ck]; ok {
+				targets = append(targets, warmupProbeTarget{
+					key:  k,
+					base: base,
+					vip:  vip,
+					url:  rawURL,
+				})
+			}
+		}
+	}
+
+	slices.Sort(uniqueVIPs)
+	summary.VIPCount = len(uniqueVIPs)
+	summary.VIPs = uniqueVIPs
+	summary.KeyCount = len(ordered)
+	summary.Total = len(targets)
+	if len(targets) == 0 {
+		return summary, nil
+	}
+
+	jobs := make(chan warmupProbeTarget, len(targets))
+	for _, t := range targets {
+		jobs <- t
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	deadVIPs := make(map[string]bool)
+	vipFailStreak := make(map[string]int)
+	missedVIPSet := make(map[string]struct{})
+	slowVIPSet := make(map[string]struct{})
+	var wg sync.WaitGroup
+	workers := min(warmupMaxWorkers, len(targets))
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				vk := t.base + "|" + t.vip
+				mu.Lock()
+				alreadyDead := deadVIPs[vk]
+				mu.Unlock()
+				if alreadyDead {
+					mu.Lock()
+					summary.Done++
+					summary.Failed++
+					mu.Unlock()
+					continue
+				}
+				if waitWhilePublishOrManualActive(ctx) != nil || waitGlobalWarmupPace(ctx) != nil {
+					return
+				}
+				mu.Lock()
+				alreadyDead = deadVIPs[vk]
+				mu.Unlock()
+				if alreadyDead {
+					mu.Lock()
+					summary.Done++
+					summary.Failed++
+					mu.Unlock()
+					continue
+				}
+				entry := clients[vk]
+				isHIT, fetched, ttfb, pErr := warmSingleVIPURLWithMetrics(ctx, entry, t.url, 2)
+				if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+					return
+				}
+
+				mu.Lock()
+				summary.Done++
+				summary.BytesFetched += fetched
+				if pErr != nil {
+					summary.Failed++
+					if summary.VIPCount >= 6 && !strings.Contains(pErr.Error(), "429") {
+						vipFailStreak[vk]++
+						if vipFailStreak[vk] >= deadVIPStrikeThreshold {
+							deadVIPs[vk] = true
+						}
+					}
+				} else {
+					delete(vipFailStreak, vk)
+					if isHIT {
+						summary.HITCount++
+						if slowTTFBThreshold > 0 && ttfb >= slowTTFBThreshold {
+							slowVIPSet[t.vip] = struct{}{}
+						}
+					} else {
+						summary.MissedCount++
+						summary.Warmed++
+						summary.MissTTFBTotal += ttfb
+						missedVIPSet[t.vip] = struct{}{}
+						if ttfb >= warmupFastMissThreshold {
+							summary.SlowMissCount++
+						} else {
+							summary.FastMissCount++
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	for v := range missedVIPSet {
+		summary.MissedVIPs = append(summary.MissedVIPs, v)
+	}
+	for v := range slowVIPSet {
+		summary.SlowHITVIPs = append(summary.SlowHITVIPs, v)
+	}
+	slices.Sort(summary.MissedVIPs)
+	slices.Sort(summary.SlowHITVIPs)
+	if summary.Done < summary.Total || ctx.Err() != nil {
+		summary.Truncated = true
+		if err := ctx.Err(); err != nil {
+			return summary, fmt.Errorf("CDN 保活未完成 (%d/%d): %w", summary.Done, summary.Total, err)
+		}
+	}
+	return summary, nil
+}
+
+// selectCanaryKeys chooses up to 8 real objects covering oldest cold previews, oldest cold .aliv blobs,
+// hot/recent .aliv blobs, and rotating .aliv cursor entries to detect L2 eviction early via full GET.
+func selectCanaryKeys(previews, blobs []string, cursor *int, perKind int) []string {
+	if perKind <= 0 {
+		perKind = warmupCanaryPerKind
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, perKind*4)
+	add := func(k string) {
+		clean := strings.TrimLeft(strings.TrimSpace(k), "/")
+		if clean == "" {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	// Oldest cold previews (tail of popularity-desc list)
+	for i := len(previews) - 1; i >= 0 && i >= len(previews)-perKind; i-- {
+		add(previews[i])
+	}
+	// Oldest cold .aliv blobs (most likely to hit LRU eviction first)
+	for i := len(blobs) - 1; i >= 0 && i >= len(blobs)-perKind; i-- {
+		add(blobs[i])
+	}
+	// Hottest/newest .aliv blobs (detect wide node resets or carrier drops)
+	for i := 0; i < len(blobs) && i < perKind; i++ {
+		add(blobs[i])
+	}
+	// Rotating cursor .aliv blobs (eventually exercises every blob as a canary)
+	if len(blobs) > 0 {
+		start := 0
+		if cursor != nil {
+			start = (*cursor) % len(blobs)
+			if start < 0 {
+				start = 0
+			}
+		}
+		for i := 0; i < perKind && i < len(blobs); i++ {
+			add(blobs[(start+i)%len(blobs)])
+		}
+		if cursor != nil {
+			*cursor = (start + perKind) % len(blobs)
+		}
+	}
+	return out
+}
+
+func queryKeepWarmPreviewsAndBlobs(ctx context.Context, pool *pgxpool.Pool) (previews []string, blobs []string, blobSizes map[string]int64, err error) {
+	if pool == nil {
+		return nil, nil, nil, errors.New("数据库未初始化")
+	}
+	blobSizes = make(map[string]int64)
+	pRows, qErr := pool.Query(ctx, `
+		SELECT cover_key FROM livery_packs
+		WHERE cover_backend = 'r2' AND cover_key <> ''
+		ORDER BY download_count DESC, updated_at DESC
+	`)
+	if qErr != nil {
+		return nil, nil, nil, qErr
+	}
+	for pRows.Next() {
+		var k string
+		if pRows.Scan(&k) == nil {
+			previews = append(previews, k)
+		}
+	}
+	pRows.Close()
+
+	iRows, qErr := pool.Query(ctx, `
+		SELECT i.preview_key, i.blob_key, COALESCE(i.blob_size, 0)
+		FROM livery_items i
+		LEFT JOIN livery_packs p ON p.id = i.pack_id
+		WHERE i.storage_backend = 'r2'
+		ORDER BY COALESCE(p.download_count, 0) DESC, i.updated_at DESC
+	`)
+	if qErr != nil {
+		return nil, nil, nil, qErr
+	}
+	seenBlob := make(map[string]struct{})
+	for iRows.Next() {
+		var pk, bk string
+		var sz int64
+		if iRows.Scan(&pk, &bk, &sz) == nil {
+			if pk != "" {
+				previews = append(previews, pk)
+			}
+			cleanBk := strings.TrimLeft(strings.TrimSpace(bk), "/")
+			if cleanBk != "" {
+				if _, dup := seenBlob[cleanBk]; !dup {
+					seenBlob[cleanBk] = struct{}{}
+					blobs = append(blobs, cleanBk)
+					blobSizes[cleanBk] = max(0, sz)
+				}
+			}
+		}
+	}
+	iRows.Close()
+	previews = PrioritizeWarmupKeys(previews)
+	return previews, blobs, blobSizes, nil
+}
+
+func buildRotatingKeysFromCatalog(previews, blobs []string, blobSizes map[string]int64, vipCount int, maxTotalBytes int64, cursor *int) []string {
+	ordered := make([]string, 0, len(previews)+len(blobs))
+	ordered = append(ordered, previews...)
+	if len(blobs) == 0 {
+		return ordered
+	}
+	if maxTotalBytes <= 0 || vipCount <= 0 {
+		return append(ordered, blobs...)
+	}
+	perVIPBudget := max(int64(1), maxTotalBytes/int64(vipCount))
+	start := 0
+	if cursor != nil {
+		start = (*cursor) % len(blobs)
+		if start < 0 {
+			start = 0
+		}
+	}
+	var used int64
+	added := 0
+	for added < len(blobs) {
+		bk := blobs[(start+added)%len(blobs)]
+		sz := blobSizes[bk]
+		if added > 0 && used+sz > perVIPBudget {
+			break
+		}
+		ordered = append(ordered, bk)
+		used += sz
+		added++
+	}
+	if cursor != nil {
+		if added >= len(blobs) {
+			*cursor = 0
+		} else {
+			*cursor = (start + added) % len(blobs)
+		}
+	}
+	return ordered
+}
+
+// buildRotatingKeepWarmKeys returns all covers/previews plus a contiguous slice of .aliv blobs
+// that fits inside maxTotalBytes across vipCount VIPs, advancing *cursor so even multi-GB libraries
+// rotate cleanly through every single blob without hard-dropping cold items.
+func buildRotatingKeepWarmKeys(ctx context.Context, pool *pgxpool.Pool, vipCount int, maxTotalBytes int64, cursor *int) ([]string, error) {
+	previews, blobs, blobSizes, err := queryKeepWarmPreviewsAndBlobs(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	return buildRotatingKeysFromCatalog(previews, blobs, blobSizes, vipCount, maxTotalBytes, cursor), nil
+}
+
+func resolveKeepWarmVIPMap(ctx context.Context, cfg *LiveryStorageConfig, useCore bool, maxCore int) (map[string][]string, int, error) {
+	vipsByBase := make(map[string][]string)
+	uniqueSet := make(map[string]struct{})
+	load := func(base string) error {
+		if base == "" {
+			return nil
+		}
+		if _, exists := vipsByBase[base]; exists {
+			return nil
+		}
+		u, err := url.Parse(base)
+		if err != nil {
+			return err
+		}
+		core, edge, err := DiscoverCoreAndEdgeVIPs(ctx, u.Host, maxCore)
+		if err != nil {
+			return err
+		}
+		chosen := core
+		if !useCore {
+			chosen = edge
+		}
+		if len(chosen) == 0 {
+			return nil
+		}
+		vipsByBase[base] = chosen
+		for _, v := range chosen {
+			uniqueSet[v] = struct{}{}
+		}
+		return nil
+	}
+	if err := load(cfg.EffectivePreviewBase()); err != nil {
+		return nil, 0, err
+	}
+	if err := load(cfg.EffectiveBlobBase()); err != nil {
+		return nil, 0, err
+	}
+	return vipsByBase, len(uniqueSet), nil
+}
+
+func dynamicKeepWarmTimeout(keyCount, vipCount int, minDur time.Duration) time.Duration {
+	if keyCount <= 0 || vipCount <= 0 {
+		return minDur
+	}
+	estimated := time.Duration(keyCount*vipCount)*getWarmupPacingInterval()*2 + 10*time.Minute
+	if estimated < minDur {
+		return minDur
+	}
+	return estimated
+}
+
+func filterVIPMap(vipsByBase map[string][]string, allow map[string]bool) map[string][]string {
+	out := make(map[string][]string, len(vipsByBase))
+	for base, list := range vipsByBase {
+		var kept []string
+		for _, v := range list {
+			if allow[v] {
+				kept = append(kept, v)
+			}
+		}
+		if len(kept) > 0 {
+			out[base] = kept
+		}
+	}
+	return out
+}
+
+func runCanaryAndRescueOnVIPMap(
+	ctx context.Context,
+	cfg *LiveryStorageConfig,
+	previews, blobs []string,
+	blobSizes map[string]int64,
+	vipsByBase map[string][]string,
+	canaryCursor, fullCursor *int,
+	lastRescue map[string]time.Time,
+	now time.Time,
+) (warmupBatchSummary, error) {
+	canaryKeys := selectCanaryKeys(previews, blobs, canaryCursor, warmupCanaryPerKind)
+	canarySummary, err := runFullGetWarmupOnVIPs(ctx, cfg, canaryKeys, vipsByBase, warmupCanarySlowTTFB)
+	if err != nil {
+		return canarySummary, err
+	}
+
+	needRescue := make(map[string]bool)
+	for _, v := range canarySummary.MissedVIPs {
+		needRescue[v] = true
+	}
+	for _, v := range canarySummary.SlowHITVIPs {
+		needRescue[v] = true
+	}
+	var rescueList []string
+	for v := range needRescue {
+		if lastRescue != nil {
+			if prev, ok := lastRescue[v]; ok && now.Sub(prev) < warmupRescueCooldown {
+				continue
+			}
+			lastRescue[v] = now
+		}
+		rescueList = append(rescueList, v)
+	}
+	slices.Sort(rescueList)
+	if len(rescueList) == 0 {
+		return canarySummary, nil
+	}
+
+	rescueAllow := make(map[string]bool, len(rescueList))
+	for _, v := range rescueList {
+		rescueAllow[v] = true
+	}
+	rescueMap := filterVIPMap(vipsByBase, rescueAllow)
+	rescueKeys := buildRotatingKeysFromCatalog(previews, blobs, blobSizes, len(rescueList), warmupCoreFullMaxBytes, fullCursor)
+	rescueSummary, rErr := runFullGetWarmupOnVIPs(ctx, cfg, rescueKeys, rescueMap, 0)
+
+	// Merge canary + rescue metrics for unified observability logging.
+	canarySummary.KeyCount += rescueSummary.KeyCount
+	canarySummary.Total += rescueSummary.Total
+	canarySummary.Done += rescueSummary.Done
+	canarySummary.HITCount += rescueSummary.HITCount
+	canarySummary.MissedCount += rescueSummary.MissedCount
+	canarySummary.FastMissCount += rescueSummary.FastMissCount
+	canarySummary.SlowMissCount += rescueSummary.SlowMissCount
+	canarySummary.MissTTFBTotal += rescueSummary.MissTTFBTotal
+	canarySummary.Warmed += rescueSummary.Warmed
+	canarySummary.Failed += rescueSummary.Failed
+	canarySummary.BytesFetched += rescueSummary.BytesFetched
+	canarySummary.Truncated = canarySummary.Truncated || rescueSummary.Truncated
+	canarySummary.RescuedAnchors = rescueList
+	return canarySummary, rErr
+}
+
+// RunKeepWarmCanaryCycle executes full-GET canary checks across the orthogonal core L2 anchors.
+// Any anchor returning non-HIT or slow TTFB (>=600ms) immediately triggers a scoped full-GET rescue sweep
+// on that anchor (subject to a 30m per-anchor cooldown).
+func RunKeepWarmCanaryCycle(ctx context.Context, pool *pgxpool.Pool, canaryCursor, fullCursor *int, lastRescue map[string]time.Time) (warmupBatchSummary, bool, error) {
+	var zero warmupBatchSummary
+	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
+		return zero, false, nil
+	}
+	cfg, err := LoadLiveryStorageConfig(ctx, pool)
+	if err != nil || cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+		return zero, false, err
+	}
+	if cfg.EffectivePreviewBase() == "" && cfg.EffectiveBlobBase() == "" {
+		return zero, false, nil
+	}
+	vipsByBase, vipCount, vErr := resolveKeepWarmVIPMap(ctx, cfg, true, warmupCoreVIPCount)
+	if vErr != nil || vipCount == 0 {
+		return zero, false, vErr
+	}
+	previews, blobs, blobSizes, qErr := queryKeepWarmPreviewsAndBlobs(ctx, pool)
+	if qErr != nil || (len(previews) == 0 && len(blobs) == 0) {
+		return zero, false, qErr
+	}
+	runTimeout := dynamicKeepWarmTimeout(len(previews)+len(blobs), vipCount, 12*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	summary, wErr := runCanaryAndRescueOnVIPMap(runCtx, cfg, previews, blobs, blobSizes, vipsByBase, canaryCursor, fullCursor, lastRescue, time.Now())
+	return summary, true, wErr
+}
+
+// RunKeepWarmCoreFullCycle executes a full GET refresh over the orthogonal core mainland L2 anchors so every
+// published preview and .aliv blob stays completely materialized on disk (rotating via cursor if > maxTotalBytes).
+func RunKeepWarmCoreFullCycle(ctx context.Context, pool *pgxpool.Pool, maxTotalBytes int64, cursor *int) (warmupBatchSummary, bool, error) {
+	var zero warmupBatchSummary
+	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
+		return zero, false, nil
+	}
+	cfg, err := LoadLiveryStorageConfig(ctx, pool)
+	if err != nil || cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+		return zero, false, err
+	}
+	if cfg.EffectivePreviewBase() == "" && cfg.EffectiveBlobBase() == "" {
+		return zero, false, nil
+	}
+	vipsByBase, vipCount, vErr := resolveKeepWarmVIPMap(ctx, cfg, true, warmupCoreVIPCount)
+	if vErr != nil || vipCount == 0 {
+		return zero, false, vErr
+	}
+	keys, kErr := buildRotatingKeepWarmKeys(ctx, pool, vipCount, maxTotalBytes, cursor)
+	if kErr != nil || len(keys) == 0 {
+		return zero, false, kErr
+	}
+	runTimeout := dynamicKeepWarmTimeout(len(keys), vipCount, 15*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	summary, wErr := runFullGetWarmupOnVIPs(runCtx, cfg, keys, vipsByBase, 0)
+	return summary, true, wErr
+}
+
 // RunKeepWarmCycle executes one non-blocking EdgeOne keep-warm sweep across regional VIPs.
 // Skipped when manual warmup or an active publish warmup gate is running, or auto-warm is disabled.
 func RunKeepWarmCycle(ctx context.Context, pool *pgxpool.Pool, includeBlobs bool, maxBlobs int) (warmupBatchSummary, bool, error) {
@@ -2202,52 +3140,76 @@ func RunKeepWarmCycle(ctx context.Context, pool *pgxpool.Pool, includeBlobs bool
 	return summary, true, wErr
 }
 
-// StartLiveryPreviewKeepWarmLoop periodically refreshes thumbnails (every 2h) and top/recent .aliv blobs
-// (at boot + every 4h) across mainland AliDNS/DNSPod EdgeOne VIPs so edge caches never drop back to cold cross-Pacific origin pulls.
+func logKeepWarmSummary(mode string, summary warmupBatchSummary, ran bool, err error, elapsed time.Duration) {
+	if !ran {
+		if err != nil {
+			common.SysWarn("cdn-keepwarm", "%s skipped with error: %v", mode, err)
+		}
+		return
+	}
+	mb := float64(summary.BytesFetched) / (1024 * 1024)
+	avgMissMs := int64(0)
+	if summary.MissedCount > 0 {
+		avgMissMs = (summary.MissTTFBTotal / time.Duration(summary.MissedCount)).Milliseconds()
+	}
+	rescued := "-"
+	if len(summary.RescuedAnchors) > 0 {
+		rescued = strings.Join(summary.RescuedAnchors, ",")
+	}
+	if err != nil || summary.Truncated {
+		common.SysWarn("cdn-keepwarm", "%s incomplete: anchors=%d(%s) keys=%d done=%d/%d hit=%d miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB truncated=%v elapsed=%s err=%v",
+			mode, summary.VIPCount, strings.Join(summary.VIPs, ","), summary.KeyCount, summary.Done, summary.Total,
+			summary.HITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
+			summary.Warmed, rescued, summary.Failed, mb, summary.Truncated, elapsed.Round(time.Second), err)
+		return
+	}
+	common.SysInfo("cdn-keepwarm", "%s done: anchors=%d(%s) keys=%d done=%d/%d hit=%d miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB elapsed=%s",
+		mode, summary.VIPCount, strings.Join(summary.VIPs, ","), summary.KeyCount, summary.Done, summary.Total,
+		summary.HITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
+		summary.Warmed, rescued, summary.Failed, mb, elapsed.Round(time.Second))
+}
+
+// StartLiveryPreviewKeepWarmLoop runs strictly full-GET dual-track warming over ISP+region-orthogonal core L2 anchors:
+// 1) Boot + every 6h: full GET sweep across all previews and .aliv blobs (byte-budget cursor rotation >2GiB);
+// 2) Every 15m: 8-object full-GET canary check per anchor, immediately rescuing any anchor that MISSes or stalls (>=600ms).
 func StartLiveryPreviewKeepWarmLoop(ctx context.Context, pool *pgxpool.Pool) {
 	if pool == nil {
 		return
 	}
+	blobCursor := 0
+	canaryCursor := 0
+	lastRescue := make(map[string]time.Time)
+
 	bootTimer := time.NewTimer(warmupBootDelay)
 	defer bootTimer.Stop()
 	select {
 	case <-ctx.Done():
 		return
 	case <-bootTimer.C:
-		bootCtx, cancelBoot := context.WithTimeout(ctx, 8*time.Minute)
-		summary, ran, err := RunKeepWarmCycle(bootCtx, pool, true, warmupBlobKeepWarmMax)
-		cancelBoot()
-		if err != nil {
-			common.SysWarn("cdn-keepwarm", "boot warmup failed: %v", err)
-		} else if ran {
-			common.SysInfo("cdn-keepwarm", "boot warmup done: vips=%d total=%d warmed=%d hit=%d failed=%d",
-				summary.VIPCount, summary.Total, summary.Warmed, summary.HITCount, summary.Failed)
-		}
+		t0 := time.Now()
+		summary, ran, err := RunKeepWarmCoreFullCycle(ctx, pool, warmupCoreFullMaxBytes, &blobCursor)
+		logKeepWarmSummary("boot-core-full-get", summary, ran, err, time.Since(t0))
 	}
 
-	ticker := time.NewTicker(warmupKeepAliveInterval)
+	ticker := time.NewTicker(warmupCanaryInterval)
 	defer ticker.Stop()
 
 	tickNum := 0
+	fullEveryTicks := int(warmupCoreFullInterval / warmupCanaryInterval) // 24 * 15m = 6h
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			tickNum++
-			includeBlobs := tickNum%2 == 0 // Every 4h also keep up to 240 .aliv blobs warm across all edge VIPs
-			stepTimeout := 4 * time.Minute
-			if includeBlobs {
-				stepTimeout = 8 * time.Minute
-			}
-			stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
-			summary, ran, err := RunKeepWarmCycle(stepCtx, pool, includeBlobs, warmupBlobKeepWarmMax)
-			cancel()
-			if err != nil {
-				common.SysWarn("cdn-keepwarm", "keepwarm tick failed (blobs=%v): %v", includeBlobs, err)
-			} else if ran {
-				common.SysInfo("cdn-keepwarm", "keepwarm done (blobs=%v): vips=%d total=%d warmed=%d hit=%d failed=%d",
-					includeBlobs, summary.VIPCount, summary.Total, summary.Warmed, summary.HITCount, summary.Failed)
+			if tickNum%fullEveryTicks == 0 {
+				t0 := time.Now()
+				summary, ran, err := RunKeepWarmCoreFullCycle(ctx, pool, warmupCoreFullMaxBytes, &blobCursor)
+				logKeepWarmSummary("core-full-get", summary, ran, err, time.Since(t0))
+			} else {
+				t0 := time.Now()
+				summary, ran, err := RunKeepWarmCanaryCycle(ctx, pool, &canaryCursor, &blobCursor, lastRescue)
+				logKeepWarmSummary("core-canary-get", summary, ran, err, time.Since(t0))
 			}
 		}
 	}
