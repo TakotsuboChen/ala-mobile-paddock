@@ -275,6 +275,14 @@ type tgUpdate struct {
 	Message  *tgMessage `json:"message"`
 }
 
+type tgUser struct {
+	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+}
+
 type tgMessage struct {
 	MessageID       int64             `json:"message_id"`
 	Text            string            `json:"text"`
@@ -285,13 +293,9 @@ type tgMessage struct {
 		Type  string `json:"type"`
 		Title string `json:"title"`
 	} `json:"chat"`
-	From *struct {
-		ID        int64  `json:"id"`
-		IsBot     bool   `json:"is_bot"`
-		Username  string `json:"username"`
-		FirstName string `json:"first_name"`
-		LastName  string `json:"last_name"`
-	} `json:"from"`
+	From           *tgUser  `json:"from"`
+	NewChatMembers []tgUser `json:"new_chat_members"`
+	LeftChatMember *tgUser  `json:"left_chat_member"`
 }
 
 // HandleTelegramWebhookPayload parses an update, deduplicates it, and processes asynchronously.
@@ -320,6 +324,19 @@ func handleTGMessageAsync(pool *pgxpool.Pool, m *tgMessage) {
 
 	if m.Chat.Type == "group" || m.Chat.Type == "supergroup" {
 		RememberTelegramChat(ctx, pool, m.Chat.ID, m.Chat.Title)
+		chatIDStr := strconv.FormatInt(m.Chat.ID, 10)
+		for _, nm := range m.NewChatMembers {
+			if nm.IsBot {
+				continue
+			}
+			nmName := strings.TrimSpace(nm.FirstName + " " + nm.LastName)
+			if resp := HandleNewMemberJoin(ctx, pool, PlatformTelegram, chatIDStr, strconv.FormatInt(nm.ID, 10), nmName, nm.Username); resp != nil {
+				EnqueueTelegramMessage(m.Chat.ID, m.MessageID, resp)
+			}
+		}
+		if m.LeftChatMember != nil && !m.LeftChatMember.IsBot {
+			HandleNewMemberLeave(ctx, pool, PlatformTelegram, chatIDStr, strconv.FormatInt(m.LeftChatMember.ID, 10))
+		}
 	}
 
 	if m.From == nil || m.From.IsBot || m.From.ID == tgGroupAnonymousBotID || m.From.ID == tgServiceBotID {
@@ -333,6 +350,24 @@ func handleTGMessageAsync(pool *pgxpool.Pool, m *tgMessage) {
 		SET telegram_username = NULLIF($2, '')
 		WHERE telegram_id = $1 AND COALESCE(telegram_username, '') <> $2
 	`, m.From.ID, tgUN)
+
+	// Newcomer reminder check on normal group messages (legacy members are unaffected).
+	if (m.Chat.Type == "group" || m.Chat.Type == "supergroup") && len(m.NewChatMembers) == 0 && m.LeftChatMember == nil && strings.TrimSpace(m.Text) != "" {
+		outcome := HandleNewMemberMessage(ctx, pool, PlatformTelegram, strconv.FormatInt(m.Chat.ID, 10), strconv.FormatInt(m.From.ID, 10), m.Text)
+		if outcome.Handled {
+			if outcome.ShouldKick {
+				if err := KickTelegramMember(ctx, pool, m.Chat.ID, m.From.ID); err != nil {
+					common.SysError("tg_bot", "kick member %d in chat %d failed: %v", m.From.ID, m.Chat.ID, err)
+					EnqueueTelegramMessage(m.Chat.ID, m.MessageID, plainResp("该新成员累计 3 次未回复“我知道了”，自动移除失败，请群管理员手动处理。"))
+				}
+				return
+			}
+			if outcome.Reply != nil {
+				EnqueueTelegramMessage(m.Chat.ID, m.MessageID, outcome.Reply)
+			}
+			return
+		}
+	}
 
 	if strings.TrimSpace(m.Text) == "" {
 		return
@@ -404,7 +439,7 @@ func MigrateTelegramChatID(ctx context.Context, pool *pgxpool.Pool, oldID, newID
 	oldStr := strconv.FormatInt(oldID, 10)
 	newStr := strconv.FormatInt(newID, 10)
 
-	for _, key := range []string{"tg_known_chats", "tg_broadcast_chats"} {
+	for _, key := range []string{"tg_known_chats", "tg_broadcast_chats", "tg_welcome_chats"} {
 		raw, _ := model.GetConfig(ctx, pool, key)
 		items := splitCSV(raw)
 		changed := false
@@ -503,8 +538,9 @@ func TelegramWebhookInfo(ctx context.Context, token string) (map[string]any, err
 // TelegramSetWebhook calls Telegram setWebhook with secret_token.
 func TelegramSetWebhook(ctx context.Context, token, webhookURL, secret string) error {
 	payload := map[string]any{
-		"url":          webhookURL,
-		"secret_token": secret,
+		"url":             webhookURL,
+		"secret_token":    secret,
+		"allowed_updates": []string{"message", "chat_member"},
 	}
 	var resp struct {
 		OK          bool   `json:"ok"`
@@ -517,6 +553,93 @@ func TelegramSetWebhook(ctx context.Context, token, webhookURL, secret string) e
 		return fmt.Errorf("telegram setWebhook: %s", resp.Description)
 	}
 	return nil
+}
+
+// KickTelegramMember kicks a user without permanent ban (ban + unban only_if_banned).
+func KickTelegramMember(ctx context.Context, pool *pgxpool.Pool, chatID, userID int64) error {
+	token, _ := model.GetConfig(ctx, pool, "tg_bot_token")
+	if token == "" {
+		return fmt.Errorf("未配置 tg_bot_token")
+	}
+	var banResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := callTelegramAPI(ctx, token, "banChatMember", map[string]any{
+		"chat_id": chatID,
+		"user_id": userID,
+	}, &banResp); err != nil {
+		return err
+	}
+	if !banResp.OK {
+		return fmt.Errorf("banChatMember: %s", banResp.Description)
+	}
+	var unbanResp struct {
+		OK bool `json:"ok"`
+	}
+	_ = callTelegramAPI(ctx, token, "unbanChatMember", map[string]any{
+		"chat_id":        chatID,
+		"user_id":        userID,
+		"only_if_banned": true,
+	}, &unbanResp)
+	return nil
+}
+
+// RefreshAllTelegramChatsInfo refreshes group title and member count for all known Telegram chats.
+func RefreshAllTelegramChatsInfo(ctx context.Context, pool *pgxpool.Pool) (map[string]string, map[string]string, error) {
+	token, _ := model.GetConfig(ctx, pool, "tg_bot_token")
+	if strings.TrimSpace(token) == "" {
+		return nil, map[string]string{}, fmt.Errorf("未配置 tg_bot_token")
+	}
+	raw, _ := model.GetConfig(ctx, pool, "tg_known_chats")
+	chats := splitCSV(raw)
+	namesRaw, _ := model.GetConfig(ctx, pool, "tg_chat_names")
+	namesMap := map[string]string{}
+	if namesRaw != "" {
+		_ = json.Unmarshal([]byte(namesRaw), &namesMap)
+	}
+	errs := map[string]string{}
+	for _, cidStr := range chats {
+		var chatID int64
+		if _, err := fmt.Sscan(cidStr, &chatID); err != nil || chatID == 0 {
+			continue
+		}
+		var cResp struct {
+			OK          bool   `json:"ok"`
+			Description string `json:"description"`
+			Result      struct {
+				Title string `json:"title"`
+			} `json:"result"`
+		}
+		if err := callTelegramAPI(ctx, token, "getChat", map[string]any{"chat_id": chatID}, &cResp); err != nil {
+			errs[cidStr] = err.Error()
+			continue
+		}
+		if !cResp.OK {
+			errs[cidStr] = cResp.Description
+			continue
+		}
+		count := 0
+		var cntResp struct {
+			OK     bool `json:"ok"`
+			Result int  `json:"result"`
+		}
+		if err := callTelegramAPI(ctx, token, "getChatMemberCount", map[string]any{"chat_id": chatID}, &cntResp); err == nil && cntResp.OK {
+			count = cntResp.Result
+		}
+		title := strings.TrimSpace(cResp.Result.Title)
+		if title != "" {
+			if count > 0 {
+				namesMap[cidStr] = fmt.Sprintf("%s|%d", title, count)
+			} else {
+				namesMap[cidStr] = title
+			}
+		}
+	}
+	if b, jErr := json.Marshal(namesMap); jErr == nil {
+		_ = model.SetConfig(ctx, pool, "tg_chat_names", string(b))
+	}
+	return namesMap, errs, nil
 }
 
 // BackfillTelegramUsernames queries getChatMember on known chats to populate missing @username entries.

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Save, Send, Users } from 'lucide-react'
+import { CheckCircle2, RefreshCw, Save, Send, Users } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
@@ -19,7 +19,20 @@ interface TGSettingsData {
   secret_set: boolean
   known_chats: string[]
   broadcast_chats: string[]
+  welcome_chats: string[]
   chat_names: Record<string, string>
+}
+
+function formatChatLabel(raw: string | undefined, fallback: string): { name: string; count: string | null } {
+  if (!raw?.trim()) return { name: fallback, count: null }
+  const idx = raw.lastIndexOf('|')
+  if (idx > 0) {
+    const cnt = raw.slice(idx + 1).trim()
+    if (/^\d+$/.test(cnt)) {
+      return { name: raw.slice(0, idx).trim() || fallback, count: cnt }
+    }
+  }
+  return { name: raw.trim(), count: null }
 }
 
 export function SettingsTelegramBotPage() {
@@ -28,6 +41,7 @@ export function SettingsTelegramBotPage() {
   const [secret, setSecret] = useState('')
   const [knownChatsDraft, setKnownChatsDraft] = useState<string[] | null>(null)
   const [broadcastChatsDraft, setBroadcastChatsDraft] = useState<string[] | null>(null)
+  const [welcomeChatsDraft, setWelcomeChatsDraft] = useState<string[] | null>(null)
   const [chatNamesDraft, setChatNamesDraft] = useState<Record<string, string> | null>(null)
   const [manualChat, setManualChat] = useState('')
   const [webhookURLInput, setWebhookURLInput] = useState(() =>
@@ -45,6 +59,7 @@ export function SettingsTelegramBotPage() {
 
   const knownChats = knownChatsDraft ?? data?.known_chats ?? []
   const broadcastChats = broadcastChatsDraft ?? data?.broadcast_chats ?? []
+  const welcomeChats = welcomeChatsDraft ?? data?.welcome_chats ?? []
   const chatNames = chatNamesDraft ?? data?.chat_names ?? {}
 
   const saveMutation = useMutation({
@@ -54,6 +69,7 @@ export function SettingsTelegramBotPage() {
         tg_webhook_secret: secret,
         known_chats: knownChats,
         broadcast_chats: broadcastChats,
+        welcome_chats: welcomeChats,
         chat_names: chatNames,
       })
     },
@@ -63,7 +79,25 @@ export function SettingsTelegramBotPage() {
       setSecret('')
       setKnownChatsDraft(null)
       setBroadcastChatsDraft(null)
+      setWelcomeChatsDraft(null)
       setChatNamesDraft(null)
+      void queryClient.invalidateQueries({ queryKey: ['settings-tg'] })
+    },
+  })
+
+  const refreshChatsMutation = useMutation({
+    mutationFn: async () => {
+      const res = await api.post('/api/paddock/settings/telegram/refresh-chats')
+      return res.data?.data as { chat_names: Record<string, string>; errors: Record<string, string> }
+    },
+    onSuccess: (res) => {
+      setChatNamesDraft(res.chat_names ?? {})
+      const errCount = Object.keys(res.errors ?? {}).length
+      if (errCount > 0) {
+        toast.warning(`已刷新群信息，${errCount} 个群获取失败`)
+      } else {
+        toast.success('已刷新全部 Telegram 群名称与人数')
+      }
       void queryClient.invalidateQueries({ queryKey: ['settings-tg'] })
     },
   })
@@ -104,11 +138,16 @@ export function SettingsTelegramBotPage() {
   const defaultWebhookURL =
     typeof window !== 'undefined' ? `${window.location.origin}/tg/webhook` : '/tg/webhook'
 
-  const toggleBroadcast = (cid: string, checked: boolean) => {
+  const toggleChatFlag = (
+    list: string[],
+    setter: (next: string[]) => void,
+    cid: string,
+    checked: boolean,
+  ) => {
     if (checked) {
-      setBroadcastChatsDraft(Array.from(new Set([...broadcastChats, cid])))
+      setter(Array.from(new Set([...list, cid])))
     } else {
-      setBroadcastChatsDraft(broadcastChats.filter((x) => x !== cid))
+      setter(list.filter((x) => x !== cid))
     }
   }
 
@@ -144,6 +183,8 @@ export function SettingsTelegramBotPage() {
                     ) : null}
                   </Label>
                   <PasswordInput
+                    autoComplete='new-password'
+                    name='tg_bot_token'
                     value={token}
                     onChange={(e) => setToken(e.target.value)}
                     placeholder={data?.token_set ? '留空保持原 Token 不变' : '123456:ABC...'}
@@ -157,6 +198,8 @@ export function SettingsTelegramBotPage() {
                     ) : null}
                   </Label>
                   <PasswordInput
+                    autoComplete='new-password'
+                    name='tg_webhook_secret'
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
                     placeholder={data?.secret_set ? '留空保持原 Secret 不变' : '用于验签 X-Telegram-Bot-Api-Secret-Token'}
@@ -201,9 +244,20 @@ export function SettingsTelegramBotPage() {
           </Card>
 
           <Card>
-            <CardHeader>
-              <CardTitle className='text-base'>群组广播目标</CardTitle>
-              <CardDescription>群内发送任何消息后自动登记 chat_id 与群名</CardDescription>
+            <CardHeader className='flex flex-row items-start justify-between gap-3 space-y-0'>
+              <div>
+                <CardTitle className='text-base'>群组广播与新人提醒目标</CardTitle>
+                <CardDescription>分别勾选「账户/纪录播报」与「新人提醒」目标群（涂装审核提醒仅推送 QQ 群）</CardDescription>
+              </div>
+              <Button
+                variant='outline'
+                size='sm'
+                disabled={refreshChatsMutation.isPending || knownChats.length === 0}
+                onClick={() => refreshChatsMutation.mutate()}
+              >
+                <RefreshCw className={`mr-1.5 size-3.5 ${refreshChatsMutation.isPending ? 'animate-spin' : ''}`} />
+                刷新群聊信息
+              </Button>
             </CardHeader>
             <CardContent className='space-y-4'>
               <div className='flex gap-2'>
@@ -232,28 +286,54 @@ export function SettingsTelegramBotPage() {
                     暂无已知 Telegram 群组
                   </div>
                 ) : (
-                  knownChats.map((cid) => (
-                    <div key={cid} className='flex flex-col gap-2 p-3 sm:flex-row sm:items-center'>
-                      <label className='flex flex-1 cursor-pointer items-center gap-2.5'>
-                        <Checkbox
-                          checked={broadcastChats.includes(cid)}
-                          onCheckedChange={(v) => toggleBroadcast(cid, v === true)}
-                        />
-                        <div>
-                          <div className='text-sm font-medium'>{chatNames[cid] || cid}</div>
-                          <div className='text-muted-foreground font-mono text-[11px]'>{cid}</div>
+                  knownChats.map((cid) => {
+                    const parsed = formatChatLabel(chatNames[cid], cid)
+                    return (
+                      <div key={cid} className='space-y-2.5 p-3'>
+                        <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
+                          <div>
+                            <div className='flex items-center gap-2 text-sm font-medium'>
+                              <span>{parsed.name}</span>
+                              {parsed.count ? (
+                                <Badge variant='secondary' className='text-[10px]'>
+                                  {parsed.count} 人
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <div className='text-muted-foreground font-mono text-[11px]'>{cid}</div>
+                          </div>
+                          <Input
+                            className='sm:w-56'
+                            placeholder='备注群名称（格式 名称|人数）'
+                            value={chatNames[cid] || ''}
+                            onChange={(e) =>
+                              setChatNamesDraft({ ...chatNames, [cid]: e.target.value })
+                            }
+                          />
                         </div>
-                      </label>
-                      <Input
-                        className='sm:w-56'
-                        placeholder='备注群名称'
-                        value={chatNames[cid] || ''}
-                        onChange={(e) =>
-                          setChatNamesDraft({ ...chatNames, [cid]: e.target.value })
-                        }
-                      />
-                    </div>
-                  ))
+                        <div className='flex flex-wrap items-center gap-4 text-xs'>
+                          <label className='flex cursor-pointer items-center gap-1.5'>
+                            <Checkbox
+                              checked={broadcastChats.includes(cid)}
+                              onCheckedChange={(v) =>
+                                toggleChatFlag(broadcastChats, setBroadcastChatsDraft, cid, v === true)
+                              }
+                            />
+                            <span>账户/纪录播报</span>
+                          </label>
+                          <label className='flex cursor-pointer items-center gap-1.5'>
+                            <Checkbox
+                              checked={welcomeChats.includes(cid)}
+                              onCheckedChange={(v) =>
+                                toggleChatFlag(welcomeChats, setWelcomeChatsDraft, cid, v === true)
+                              }
+                            />
+                            <span>新人提醒</span>
+                          </label>
+                        </div>
+                      </div>
+                    )
+                  })
                 )}
               </div>
 

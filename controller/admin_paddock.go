@@ -1010,12 +1010,13 @@ func ApiAdminSettingsSiteUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 	}
 }
 
-// ApiAdminSettingsQQGet / Update
+// ApiAdminSettingsQQGet / Update / RefreshGroups
 func ApiAdminSettingsQQGet(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		cfgs, err := model.GetConfigs(ctx, pool, []string{
-			"bot_app_id", "bot_app_secret", "bot_known_groups", "bot_broadcast_groups", "bot_group_names",
+			"bot_app_id", "bot_app_secret", "bot_known_groups",
+			"bot_broadcast_groups", "bot_welcome_groups", "bot_audit_groups", "bot_group_names",
 		})
 		if err != nil {
 			common.ApiError(c, http.StatusInternalServerError, "读取 QQ Bot 配置失败")
@@ -1025,12 +1026,43 @@ func ApiAdminSettingsQQGet(pool *pgxpool.Pool) gin.HandlerFunc {
 		if raw := cfgs["bot_group_names"]; raw != "" {
 			_ = json.Unmarshal([]byte(raw), &namesMap)
 		}
+		known := splitNonEmptyCSV(cfgs["bot_known_groups"])
+		// Auto-refresh missing names, stale "|0" counts, or when explicitly requested via ?refresh=1.
+		missingName := false
+		for _, gid := range known {
+			label := strings.TrimSpace(namesMap[gid])
+			if label == "" || strings.HasSuffix(label, "|0") {
+				missingName = true
+				break
+			}
+		}
+		if (c.Query("refresh") == "1" || missingName) && cfgs["bot_app_id"] != "" && cfgs["bot_app_secret"] != "" && len(known) > 0 {
+			if refreshed, _, rErr := service.RefreshAllQQGroupsInfo(ctx, pool); rErr == nil && refreshed != nil {
+				namesMap = refreshed
+			}
+		}
 		common.ApiSuccess(c, gin.H{
 			"bot_app_id":       cfgs["bot_app_id"],
 			"bot_secret_set":   strings.TrimSpace(cfgs["bot_app_secret"]) != "",
-			"known_groups":     splitNonEmptyCSV(cfgs["bot_known_groups"]),
+			"known_groups":     known,
 			"broadcast_groups": splitNonEmptyCSV(cfgs["bot_broadcast_groups"]),
+			"welcome_groups":   splitNonEmptyCSV(cfgs["bot_welcome_groups"]),
+			"audit_groups":     splitNonEmptyCSV(cfgs["bot_audit_groups"]),
 			"group_names":      namesMap,
+		})
+	}
+}
+
+func ApiAdminSettingsQQRefreshGroups(pool *pgxpool.Pool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		namesMap, errs, err := service.RefreshAllQQGroupsInfo(c.Request.Context(), pool)
+		if err != nil {
+			common.ApiError(c, http.StatusBadGateway, err.Error())
+			return
+		}
+		common.ApiSuccess(c, gin.H{
+			"group_names": namesMap,
+			"errors":      errs,
 		})
 	}
 }
@@ -1042,6 +1074,8 @@ func ApiAdminSettingsQQUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			BotAppSecret    string            `json:"bot_app_secret"`
 			KnownGroups     []string          `json:"known_groups"`
 			BroadcastGroups []string          `json:"broadcast_groups"`
+			WelcomeGroups   []string          `json:"welcome_groups"`
+			AuditGroups     []string          `json:"audit_groups"`
 			GroupNames      map[string]string `json:"group_names"`
 		}
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
@@ -1052,6 +1086,8 @@ func ApiAdminSettingsQQUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			"bot_app_id":           strings.TrimSpace(req.BotAppID),
 			"bot_known_groups":     joinUniqueCSV(req.KnownGroups),
 			"bot_broadcast_groups": joinUniqueCSV(req.BroadcastGroups),
+			"bot_welcome_groups":   joinUniqueCSV(req.WelcomeGroups),
+			"bot_audit_groups":     joinUniqueCSV(req.AuditGroups),
 		}
 		if strings.TrimSpace(req.BotAppSecret) != "" {
 			pairs["bot_app_secret"] = strings.TrimSpace(req.BotAppSecret)
@@ -1069,17 +1105,20 @@ func ApiAdminSettingsQQUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			"bot_app_id":      pairs["bot_app_id"],
 			"secret_updated":  strings.TrimSpace(req.BotAppSecret) != "",
 			"broadcast_count": len(req.BroadcastGroups),
+			"welcome_count":   len(req.WelcomeGroups),
+			"audit_count":     len(req.AuditGroups),
 		})
 		common.ApiSuccessMessage(c, "QQ Bot 配置已保存", nil)
 	}
 }
 
-// ApiAdminSettingsTGGet / Update / Check / SetWebhook / Backfill
+// ApiAdminSettingsTGGet / Update / Check / SetWebhook / Backfill / RefreshChats
 func ApiAdminSettingsTGGet(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		cfgs, err := model.GetConfigs(ctx, pool, []string{
-			"tg_bot_token", "tg_webhook_secret", "tg_known_chats", "tg_broadcast_chats", "tg_chat_names",
+			"tg_bot_token", "tg_webhook_secret", "tg_known_chats",
+			"tg_broadcast_chats", "tg_welcome_chats", "tg_chat_names",
 		})
 		if err != nil {
 			common.ApiError(c, http.StatusInternalServerError, "读取 Telegram 配置失败")
@@ -1094,7 +1133,22 @@ func ApiAdminSettingsTGGet(pool *pgxpool.Pool) gin.HandlerFunc {
 			"secret_set":      strings.TrimSpace(cfgs["tg_webhook_secret"]) != "",
 			"known_chats":     splitNonEmptyCSV(cfgs["tg_known_chats"]),
 			"broadcast_chats": splitNonEmptyCSV(cfgs["tg_broadcast_chats"]),
+			"welcome_chats":   splitNonEmptyCSV(cfgs["tg_welcome_chats"]),
 			"chat_names":      namesMap,
+		})
+	}
+}
+
+func ApiAdminSettingsTGRefreshChats(pool *pgxpool.Pool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		namesMap, errs, err := service.RefreshAllTelegramChatsInfo(c.Request.Context(), pool)
+		if err != nil {
+			common.ApiError(c, http.StatusBadGateway, err.Error())
+			return
+		}
+		common.ApiSuccess(c, gin.H{
+			"chat_names": namesMap,
+			"errors":     errs,
 		})
 	}
 }
@@ -1106,6 +1160,7 @@ func ApiAdminSettingsTGUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			WebhookSecret  string            `json:"tg_webhook_secret"`
 			KnownChats     []string          `json:"known_chats"`
 			BroadcastChats []string          `json:"broadcast_chats"`
+			WelcomeChats   []string          `json:"welcome_chats"`
 			ChatNames      map[string]string `json:"chat_names"`
 		}
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
@@ -1115,6 +1170,7 @@ func ApiAdminSettingsTGUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 		pairs := map[string]string{
 			"tg_known_chats":     joinUniqueCSV(req.KnownChats),
 			"tg_broadcast_chats": joinUniqueCSV(req.BroadcastChats),
+			"tg_welcome_chats":   joinUniqueCSV(req.WelcomeChats),
 		}
 		if strings.TrimSpace(req.Token) != "" {
 			pairs["tg_bot_token"] = strings.TrimSpace(req.Token)
@@ -1135,6 +1191,7 @@ func ApiAdminSettingsTGUpdate(pool *pgxpool.Pool) gin.HandlerFunc {
 			"token_updated":   strings.TrimSpace(req.Token) != "",
 			"secret_updated":  strings.TrimSpace(req.WebhookSecret) != "",
 			"broadcast_count": len(req.BroadcastChats),
+			"welcome_count":   len(req.WelcomeChats),
 		})
 		common.ApiSuccessMessage(c, "Telegram Bot 配置已保存", nil)
 	}

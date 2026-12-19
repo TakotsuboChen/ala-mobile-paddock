@@ -133,6 +133,14 @@ type qqGroupMessageData struct {
 	} `json:"message_scene"`
 }
 
+type qqGroupMemberEventData struct {
+	Timestamp   int64  `json:"timestamp"`
+	GroupOpenID string `json:"group_openid"`
+	MemberOpenID string `json:"member_openid"`
+}
+
+const qqAPIBase = "https://api.bot.qq.com"
+
 // HandleQQWebhookPayload validates and dispatches an authenticated QQ Open Platform webhook payload.
 func HandleQQWebhookPayload(ctx context.Context, pool *pgxpool.Pool, body []byte) (int, any) {
 	var p qqWebhookPayload
@@ -169,6 +177,20 @@ func HandleQQWebhookPayload(ctx context.Context, pool *pgxpool.Pool, body []byte
 				}
 				go handleQQGroupAsync(pool, d.GroupOpenID, identity, d.Author.Username, msgID, refID, d.Content)
 			}
+		case "GROUP_MEMBER_ADD":
+			var d qqGroupMemberEventData
+			if err := json.Unmarshal(p.D, &d); err == nil && d.GroupOpenID != "" && d.MemberOpenID != "" {
+				go handleQQMemberJoinAsync(pool, d.GroupOpenID, d.MemberOpenID)
+			}
+		case "GROUP_MEMBER_REMOVE":
+			var d qqGroupMemberEventData
+			if err := json.Unmarshal(p.D, &d); err == nil && d.GroupOpenID != "" && d.MemberOpenID != "" {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					HandleNewMemberLeave(ctx, pool, PlatformQQ, d.GroupOpenID, d.MemberOpenID)
+				}()
+			}
 		case "C2C_MESSAGE_CREATE":
 			var d qqGroupMessageData
 			if err := json.Unmarshal(p.D, &d); err == nil {
@@ -191,11 +213,42 @@ func HandleQQWebhookPayload(ctx context.Context, pool *pgxpool.Pool, body []byte
 	return http.StatusOK, map[string]string{"status": "ok"}
 }
 
+func handleQQMemberJoinAsync(pool *pgxpool.Pool, groupOpenID, memberOpenID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	RememberQQGroup(ctx, pool, groupOpenID)
+	if resp := HandleNewMemberJoin(ctx, pool, PlatformQQ, groupOpenID, memberOpenID, "", ""); resp != nil && resp.Text != "" {
+		EnqueueQQDirect(groupOpenID, resp.Text)
+	}
+}
+
 func handleQQGroupAsync(pool *pgxpool.Pool, groupOpenID, memberOpenID, authorName, msgID, refID, content string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	RememberQQGroup(ctx, pool, groupOpenID)
+
+	if memberOpenID != "" {
+		outcome := HandleNewMemberMessage(ctx, pool, PlatformQQ, groupOpenID, memberOpenID, content)
+		if outcome.Handled {
+			if outcome.ShouldKick {
+				if err := KickQQGroupMember(ctx, pool, groupOpenID, memberOpenID); err != nil {
+					common.SysError("qq_bot", "kick member %s in %s failed: %v", memberOpenID, groupOpenID, err)
+					EnqueueQQReply("group", groupOpenID, msgID, msgID, "该新成员累计 3 次未回复“我知道了”，自动移除失败，请群管理员手动处理。")
+				}
+				return
+			}
+			if outcome.Reply != nil && strings.TrimSpace(outcome.Reply.Text) != "" {
+				// 2nd/3rd reminder: non-@ reply referencing the user's message.
+				replyRef := refID
+				if replyRef == "" {
+					replyRef = msgID
+				}
+				EnqueueQQReply("group", groupOpenID, msgID, replyRef, outcome.Reply.Text)
+			}
+			return
+		}
+	}
 
 	resp, err := ProcessBotMessage(ctx, pool, IncomingBotMessage{
 		Platform:     PlatformQQ,
@@ -212,6 +265,38 @@ func handleQQGroupAsync(pool *pgxpool.Pool, groupOpenID, memberOpenID, authorNam
 	if resp != nil && strings.TrimSpace(resp.Text) != "" {
 		EnqueueQQReply("group", groupOpenID, msgID, refID, resp.Text)
 	}
+}
+
+// KickQQGroupMember removes a member via QQ Open Platform batch_remove_members API.
+func KickQQGroupMember(ctx context.Context, pool *pgxpool.Pool, groupOpenID, memberOpenID string) error {
+	cfgs, err := model.GetConfigs(ctx, pool, []string{"bot_app_id", "bot_app_secret"})
+	if err != nil || cfgs["bot_app_id"] == "" || cfgs["bot_app_secret"] == "" {
+		return fmt.Errorf("未配置 bot_app_id / bot_app_secret")
+	}
+	tok, err := getQQAccessToken(ctx, cfgs["bot_app_id"], cfgs["bot_app_secret"])
+	if err != nil {
+		return err
+	}
+	rawBody, _ := json.Marshal(map[string]any{
+		"member_openids": []string{memberOpenID},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qqAPIBase+"/v2/groups/"+groupOpenID+"/batch_remove_members", bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "QQBot "+tok)
+	req.Header.Set("X-Union-Appid", cfgs["bot_app_id"])
+	resp, err := qqHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("batch_remove_members HTTP %d: %s", resp.StatusCode, string(errBytes))
+	}
+	return nil
 }
 
 func handleQQC2CAsync(pool *pgxpool.Pool, userOpenID, authorName, msgID, refID, content string) {
@@ -235,7 +320,12 @@ func handleQQC2CAsync(pool *pgxpool.Pool, userOpenID, authorName, msgID, refID, 
 	}
 }
 
-// RememberQQGroup discovers new group_openid entries and asynchronously fetches group info from QQ Open Platform.
+var (
+	qqGroupInfoRefreshedMu sync.Mutex
+	qqGroupInfoRefreshedAt = map[string]time.Time{}
+)
+
+// RememberQQGroup discovers new group_openid entries and refreshes missing or stale group info.
 func RememberQQGroup(ctx context.Context, pool *pgxpool.Pool, groupOpenID string) {
 	if groupOpenID == "" {
 		return
@@ -247,20 +337,67 @@ func RememberQQGroup(ctx context.Context, pool *pgxpool.Pool, groupOpenID string
 		_ = model.SetConfig(ctx, pool, "bot_known_groups", strings.Join(groups, ","))
 	}
 
-	// Opportunistically fetch group name if not cached yet.
 	namesRaw, _ := model.GetConfig(ctx, pool, "bot_group_names")
 	namesMap := map[string]string{}
 	if namesRaw != "" {
 		_ = json.Unmarshal([]byte(namesRaw), &namesMap)
 	}
-	if _, exists := namesMap[groupOpenID]; !exists {
-		if label := fetchQQGroupInfo(ctx, pool, groupOpenID); label != "" {
+
+	qqGroupInfoRefreshedMu.Lock()
+	lastRef := qqGroupInfoRefreshedAt[groupOpenID]
+	qqGroupInfoRefreshedMu.Unlock()
+	needRefresh := strings.TrimSpace(namesMap[groupOpenID]) == "" || time.Since(lastRef) > 6*time.Hour
+	if needRefresh {
+		if label, err := fetchQQGroupInfo(ctx, pool, groupOpenID); err == nil && label != "" {
 			namesMap[groupOpenID] = label
-			if b, err := json.Marshal(namesMap); err == nil {
+			if b, jErr := json.Marshal(namesMap); jErr == nil {
 				_ = model.SetConfig(ctx, pool, "bot_group_names", string(b))
 			}
+			qqGroupInfoRefreshedMu.Lock()
+			qqGroupInfoRefreshedAt[groupOpenID] = time.Now()
+			qqGroupInfoRefreshedMu.Unlock()
 		}
 	}
+}
+
+// RefreshAllQQGroupsInfo fetches fresh group name and member count for every known QQ group.
+func RefreshAllQQGroupsInfo(ctx context.Context, pool *pgxpool.Pool) (map[string]string, map[string]string, error) {
+	raw, _ := model.GetConfig(ctx, pool, "bot_known_groups")
+	groups := splitCSV(raw)
+	namesRaw, _ := model.GetConfig(ctx, pool, "bot_group_names")
+	namesMap := map[string]string{}
+	if namesRaw != "" {
+		_ = json.Unmarshal([]byte(namesRaw), &namesMap)
+	}
+	cfgs, err := model.GetConfigs(ctx, pool, []string{"bot_app_id", "bot_app_secret"})
+	if err != nil || cfgs["bot_app_id"] == "" || cfgs["bot_app_secret"] == "" {
+		return namesMap, map[string]string{}, fmt.Errorf("未配置 bot_app_id 或 bot_app_secret")
+	}
+	tok, err := getQQAccessToken(ctx, cfgs["bot_app_id"], cfgs["bot_app_secret"])
+	if err != nil {
+		return namesMap, map[string]string{}, err
+	}
+
+	errs := map[string]string{}
+	now := time.Now()
+	for _, gid := range groups {
+		label, fErr := fetchQQGroupInfoWithToken(ctx, cfgs["bot_app_id"], tok, gid)
+		if fErr != nil {
+			errs[gid] = fErr.Error()
+			common.SysWarn("qq_bot", "refresh group info failed for %s: %v", gid, fErr)
+			continue
+		}
+		if label != "" {
+			namesMap[gid] = label
+			qqGroupInfoRefreshedMu.Lock()
+			qqGroupInfoRefreshedAt[gid] = now
+			qqGroupInfoRefreshedMu.Unlock()
+		}
+	}
+	if b, jErr := json.Marshal(namesMap); jErr == nil {
+		_ = model.SetConfig(ctx, pool, "bot_group_names", string(b))
+	}
+	return namesMap, errs, nil
 }
 
 func slicesContains(s []string, target string) bool {
@@ -306,37 +443,45 @@ func getQQAccessToken(ctx context.Context, appID, appSecret string) (string, err
 	return res.AccessToken, nil
 }
 
-func fetchQQGroupInfo(ctx context.Context, pool *pgxpool.Pool, groupOpenID string) string {
+func fetchQQGroupInfo(ctx context.Context, pool *pgxpool.Pool, groupOpenID string) (string, error) {
 	cfgs, err := model.GetConfigs(ctx, pool, []string{"bot_app_id", "bot_app_secret"})
 	if err != nil || cfgs["bot_app_id"] == "" || cfgs["bot_app_secret"] == "" {
-		return ""
+		return "", fmt.Errorf("未配置 bot_app_id/bot_app_secret")
 	}
 	tok, err := getQQAccessToken(ctx, cfgs["bot_app_id"], cfgs["bot_app_secret"])
 	if err != nil {
-		return ""
+		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.sgroup.qq.com/v2/groups/"+groupOpenID+"/info", nil)
+	return fetchQQGroupInfoWithToken(ctx, cfgs["bot_app_id"], tok, groupOpenID)
+}
+
+func fetchQQGroupInfoWithToken(ctx context.Context, appID, tok, groupOpenID string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qqAPIBase+"/v2/groups/"+groupOpenID+"/info", nil)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	req.Header.Set("Authorization", "QQBot "+tok)
-	req.Header.Set("X-Union-Appid", cfgs["bot_app_id"])
+	req.Header.Set("X-Union-Appid", appID)
 	resp, err := qqHTTP.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return ""
+	if err != nil {
+		return "", err
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))
+	}
 	var info struct {
-		GroupName   string `json:"group_name"`
-		MemberCount int    `json:"member_count"`
+		GroupName      string `json:"group_name"`
+		GroupMemberNum int    `json:"group_member_num"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil || info.GroupName == "" {
-		return ""
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("%s|%d", info.GroupName, info.MemberCount)
+	if strings.TrimSpace(info.GroupName) == "" {
+		return "", fmt.Errorf("返回群名为空")
+	}
+	return fmt.Sprintf("%s|%d", strings.TrimSpace(info.GroupName), info.GroupMemberNum), nil
 }
 
 func usesQQMarkdown(content string) bool {
@@ -366,9 +511,9 @@ func sendQQOutbound(pool *pgxpool.Pool, job qqOutboundJob) {
 		return
 	}
 
-	endpoint := fmt.Sprintf("https://api.sgroup.qq.com/v2/groups/%s/messages", job.targetID)
+	endpoint := fmt.Sprintf("%s/v2/groups/%s/messages", qqAPIBase, job.targetID)
 	if job.targetType == "c2c" {
-		endpoint = fmt.Sprintf("https://api.sgroup.qq.com/v2/users/%s/messages", job.targetID)
+		endpoint = fmt.Sprintf("%s/v2/users/%s/messages", qqAPIBase, job.targetID)
 	}
 
 	payload := map[string]any{
