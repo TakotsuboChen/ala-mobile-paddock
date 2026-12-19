@@ -15,31 +15,41 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// SlotFlagOverride represents a paint/finish change on an inherited pack item.
+// SlotFlagOverride represents a paint/finish or display team/driver change on an inherited pack item.
 type SlotFlagOverride struct {
-	SlotKey       string `json:"slot_key"`
-	PaintMetallic int16  `json:"paint_metallic"`
-	FinishMatte   int16  `json:"finish_matte"`
+	SlotKey            string  `json:"slot_key"`
+	PaintMetallic      int16   `json:"paint_metallic"`
+	FinishMatte        int16   `json:"finish_matte"`
+	OldPaintMetallic   *int16  `json:"old_paint_metallic,omitempty"`
+	OldFinishMatte     *int16  `json:"old_finish_matte,omitempty"`
+	DisplayTeamID      string  `json:"display_team_id,omitempty"`
+	DisplayTeamName    string  `json:"display_team_name,omitempty"`
+	OldDisplayTeamName *string `json:"old_display_team_name,omitempty"`
+	DriverID           string  `json:"driver_id,omitempty"`
+	DriverName         string  `json:"driver_name,omitempty"`
+	OldDriverName      *string `json:"old_driver_name,omitempty"`
 }
 
 // SubmissionMeta holds canonical/custom classification of a livery submission.
 type SubmissionMeta struct {
-	Category            string             `json:"category"`              // real_regular | real_special | fictional
-	PackKind            string             `json:"pack_kind"`             // pack | single
-	Era                 *int16             `json:"era,omitempty"`         // 0=GE 1=AA; nil only when cross-era fictional pack
-	SeasonYear          *int16             `json:"season_year,omitempty"` // 1950..2099 for real_*
-	GPID                *int               `json:"gp_id,omitempty"`       // real_special required
-	GPName              string             `json:"gp_name,omitempty"`
-	GPSlug              string             `json:"gp_slug,omitempty"`
-	Title               string             `json:"title"`
-	Description         string             `json:"description,omitempty"`
-	DescriptionProvided bool               `json:"description_provided,omitempty"`
+	Category             string             `json:"category"`              // real_regular | real_special | fictional
+	PackKind             string             `json:"pack_kind"`             // pack | single
+	Era                  *int16             `json:"era,omitempty"`         // 0=GE 1=AA; nil only when cross-era fictional pack
+	SeasonYear           *int16             `json:"season_year,omitempty"` // 1950..2099 for real_*
+	GPID                 *int               `json:"gp_id,omitempty"`       // real_special required
+	GPName               string             `json:"gp_name,omitempty"`
+	GPSlug               string             `json:"gp_slug,omitempty"`
+	Title                string             `json:"title"`
+	Description          string             `json:"description,omitempty"`
+	OldDescription       *string            `json:"old_description,omitempty"`
+	DescriptionProvided  bool               `json:"description_provided,omitempty"`
 	ReviewNote           string             `json:"review_note,omitempty"`
 	RequireUpdateNote    bool               `json:"require_update_note,omitempty"`
 	IsOriginal           bool               `json:"is_original,omitempty"`
 	SkipProofRequirement bool               `json:"skip_proof_requirement,omitempty"`
 	DeletedSlotKeys      []string           `json:"deleted_slot_keys,omitempty"`
 	FlagOverrides        []SlotFlagOverride `json:"slot_flag_overrides,omitempty"`
+	DisplayTeams         map[string]string  `json:"display_teams,omitempty"` // modelTeamId str -> displayConstructorId
 }
 
 // ProofImageItem represents one author-uploaded project screenshot stored on a livery submission.
@@ -81,7 +91,11 @@ type StagedSubmissionItem struct {
 	StorageBackend string `json:"storage_backend"`
 	BlobSHA256     string `json:"blob_sha256"`
 	BlobSize       int    `json:"blob_size"`
-	SortOrder      int    `json:"sort_order"`
+	SortOrder       int    `json:"sort_order"`
+	DisplayTeamID   string `json:"display_team_id,omitempty"`
+	DisplayTeamName string `json:"display_team_name,omitempty"`
+	DriverID        string `json:"driver_id,omitempty"`
+	DriverName      string `json:"driver_name,omitempty"`
 }
 
 // SanitizeLiveryTitle trims whitespace, strips control characters and normalizes internal spacing.
@@ -421,6 +435,46 @@ func ValidateReadyForSubmit(actionType string, targetPackID *uuid.UUID, meta Sub
 		return meta, "无效的涂装分类"
 	}
 
+	// Real livery team-split & helmet driver validation for newly uploaded/modified items.
+	if (meta.Category == "real_regular" || meta.Category == "real_special") && meta.SeasonYear != nil && len(items) > 0 {
+		yr := *meta.SeasonYear
+		needsSplit := constant.NeedsDisplayTeamSplit(meta.Category, meta.SeasonYear)
+		modelToDisp := map[int16]string{}
+		dispToModel := map[string]int16{}
+		for _, it := range items {
+			effectiveCtor := ""
+			if needsSplit {
+				dispID := strings.TrimSpace(it.DisplayTeamID)
+				if dispID == "" {
+					return meta, fmt.Sprintf("请选择 %d 赛季对应的涂装车队（模型车队 ID %d）", yr, it.TeamID)
+				}
+				if _, ok := constant.ValidateConstructorForYear(yr, dispID); !ok {
+					return meta, fmt.Sprintf("所选涂装车队不属于 %d 赛季", yr)
+				}
+				if prev, exists := modelToDisp[it.TeamID]; exists && prev != dispID {
+					return meta, "同一模型车队的槽位必须对应同一涂装车队"
+				}
+				if prevModel, exists := dispToModel[dispID]; exists && prevModel != it.TeamID {
+					return meta, "同一涂装包内不同的模型车队不能配对同一涂装车队"
+				}
+				modelToDisp[it.TeamID] = dispID
+				dispToModel[dispID] = it.TeamID
+				effectiveCtor = dispID
+			} else {
+				effectiveCtor = constant.ModelTeamToHistoryConstructorID[it.TeamID]
+			}
+
+			if it.SlotType == "helmet_1" || it.SlotType == "helmet_2" {
+				if strings.TrimSpace(it.DriverID) == "" {
+					return meta, fmt.Sprintf("请为头盔槽位（%s）选择对应的车手", constant.SlotLabel(it.SlotType))
+				}
+				if _, ok := constant.ValidateDriverForSlot(yr, effectiveCtor, strings.TrimSpace(it.DriverID)); !ok {
+					return meta, fmt.Sprintf("所选车手与 %d 赛季该车队不匹配", yr)
+				}
+			}
+		}
+	}
+
 	return meta, ""
 }
 
@@ -469,7 +523,7 @@ func RebuildPackSearchTextTx(ctx context.Context, tx pgx.Tx, packID uuid.UUID) e
 	addToken(ownerName)
 
 	rows, err := tx.Query(ctx, `
-		SELECT i.team_id, i.slot_type, i.canonical_name, COALESCE(u.username, '')
+		SELECT i.team_id, i.slot_type, i.canonical_name, i.display_team_name, i.display_team_id, i.driver_name, i.driver_id, COALESCE(u.username, '')
 		FROM livery_items i
 		LEFT JOIN users u ON u.id = i.author_user_id
 		WHERE i.pack_id = $1
@@ -481,12 +535,24 @@ func RebuildPackSearchTextTx(ctx context.Context, tx pgx.Tx, packID uuid.UUID) e
 
 	for rows.Next() {
 		var teamID int16
-		var slotType, canon, author string
-		if err := rows.Scan(&teamID, &slotType, &canon, &author); err != nil {
+		var slotType, canon, dispTeamName, dispTeamID, drvName, drvID, author string
+		if err := rows.Scan(&teamID, &slotType, &canon, &dispTeamName, &dispTeamID, &drvName, &drvID, &author); err != nil {
 			return err
 		}
 		addToken(author)
 		addToken(constant.BuildTeamSearchText(teamID, slotType, canon))
+		if dispTeamName != "" {
+			addToken(dispTeamName)
+		}
+		if dispTeamID != "" {
+			addToken(dispTeamID)
+		}
+		if drvName != "" {
+			addToken(drvName)
+		}
+		if drvID != "" {
+			addToken(drvID)
+		}
 	}
 
 	_, err = tx.Exec(ctx, `

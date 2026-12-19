@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	DefaultLiveryMonthlyBaseQuotaMB    int64 = 200
+	DefaultLiveryMonthlyBaseQuotaMB    int64 = 120
 	DefaultLiveryContribBonusMB        int64 = 20
 	DefaultLiverySponsorBonusMBPerYuan int64 = 20
 	bytesPerMiB                        int64 = 1024 * 1024

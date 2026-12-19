@@ -298,7 +298,7 @@ export function SettingsLiveryStoragePage() {
   const authType = authTypeDraft ?? data?.livery_cdn_auth_type ?? 'none'
   const authParam = authParamDraft ?? data?.livery_cdn_auth_param ?? ''
   const authTTLStr = authTTLDraft ?? String(data?.livery_cdn_auth_ttl ?? 600)
-  const baseQuotaMbStr = baseQuotaMbDraft ?? String(data?.livery_monthly_base_quota_mb ?? 200)
+  const baseQuotaMbStr = baseQuotaMbDraft ?? String(data?.livery_monthly_base_quota_mb ?? 120)
   const contribBonusMbStr = contribBonusMbDraft ?? String(data?.livery_contrib_bonus_mb ?? 20)
   const sponsorBonusMbStr = sponsorBonusMbDraft ?? String(data?.livery_sponsor_bonus_mb_per_yuan ?? 20)
 
@@ -342,7 +342,7 @@ export function SettingsLiveryStoragePage() {
         clear_cdn_auth_key: clearAuthKey,
         livery_cdn_auth_param: authParam,
         livery_cdn_auth_ttl: Number.isFinite(ttlParsed) ? ttlParsed : 600,
-        livery_monthly_base_quota_mb: Number.isFinite(baseQuotaParsed) ? baseQuotaParsed : 200,
+        livery_monthly_base_quota_mb: Number.isFinite(baseQuotaParsed) ? baseQuotaParsed : 120,
         livery_contrib_bonus_mb: Number.isFinite(contribParsed) ? contribParsed : 20,
         livery_sponsor_bonus_mb_per_yuan: Number.isFinite(sponsorParsed) ? sponsorParsed : 20,
       })

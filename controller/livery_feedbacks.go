@@ -210,6 +210,7 @@ func MobileLiveryPackFeedbackPost(pool *pgxpool.Pool) gin.HandlerFunc {
 		model.WriteAppLog(pool, "info", "livery", "livery_feedback", st.Username,
 			fmt.Sprintf("提交涂装问题反馈：%s（%s）", packTitle, content),
 			map[string]any{"feedback_id": fbID.String(), "pack_id": packID.String()})
+		service.ScheduleLiveryAuditNotify(pool)
 
 		c.JSON(http.StatusOK, gin.H{
 			"id":     fbID.String(),
@@ -1038,6 +1039,7 @@ func MobileLiverySponsorProofSubmit(pool *pgxpool.Pool, garage *service.GarageCo
 		model.WriteAppLog(pool, "info", "livery", "sponsor_proof_submit", st.Username,
 			fmt.Sprintf("提交赞助提额证明：%s", note),
 			map[string]any{"feedback_id": fbID.String()})
+		service.ScheduleLiveryAuditNotify(pool)
 
 		c.JSON(http.StatusOK, gin.H{
 			"id":     fbID.String(),
@@ -1240,16 +1242,29 @@ func MobileLiveryModFeedbacks(pool *pgxpool.Pool) gin.HandlerFunc {
 		releaseExpiredClaims(ctx, pool)
 
 		statusFilter := strings.TrimSpace(c.DefaultQuery("status", "pending"))
+		limit, offset := parsePagination(c, 30, 100)
 		whereSQL := "WHERE f.source = 'user' AND f.status IN ('pending', 'claimed')"
 		orderSQL := "ORDER BY (f.claimed_by = $1) DESC, (f.status = 'pending') DESC, f.created_at ASC"
 		args := []any{uid}
-		if statusFilter == "all" {
+		isHistory := statusFilter == "history"
+		var total int64
+		if isHistory {
+			whereSQL = "WHERE f.source = 'user' AND f.status NOT IN ('pending', 'claimed')"
+			orderSQL = "ORDER BY COALESCE(f.handled_at, f.updated_at) DESC, f.id DESC"
+			_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM livery_feedbacks f WHERE f.source = 'user' AND f.status NOT IN ('pending', 'claimed')`).Scan(&total)
+			args = []any{}
+		} else if statusFilter == "all" {
 			whereSQL = "WHERE f.source = 'user'"
 			orderSQL = "ORDER BY (f.claimed_by = $1) DESC, (f.status IN ('pending', 'claimed')) DESC, f.updated_at DESC"
 		} else if statusFilter != "" && statusFilter != "pending" {
 			whereSQL = "WHERE f.source = 'user' AND f.status = $2"
 			args = append(args, statusFilter)
 			orderSQL = "ORDER BY f.updated_at DESC"
+		}
+
+		limitClause := "LIMIT 100"
+		if isHistory {
+			limitClause = fmt.Sprintf("LIMIT %d OFFSET %d", limit, offset)
 		}
 
 		rows, err := pool.Query(ctx, fmt.Sprintf(`
@@ -1267,8 +1282,8 @@ func MobileLiveryModFeedbacks(pool *pgxpool.Pool) gin.HandlerFunc {
 			LEFT JOIN users cu ON cu.id = f.claimed_by
 			%s
 			%s
-			LIMIT 100
-		`, whereSQL, orderSQL), args...)
+			%s
+		`, whereSQL, orderSQL, limitClause), args...)
 		if err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "查询问题反馈列表失败")
 			return
@@ -1358,6 +1373,10 @@ func MobileLiveryModFeedbacks(pool *pgxpool.Pool) gin.HandlerFunc {
 				"updated_at":           common.FormatBeijing(r.updatedAt),
 				"handled_at":           handledAtStr,
 			})
+		}
+		if isHistory {
+			c.JSON(http.StatusOK, gin.H{"total": total, "items": items})
+			return
 		}
 		c.JSON(http.StatusOK, gin.H{"items": items})
 	}
@@ -1770,6 +1789,7 @@ func executeFeedbackHandle(
 	for _, k := range keysToDelete {
 		service.DeleteLiveryObject(context.Background(), pool, garage, k)
 	}
+	service.ScheduleLiveryAuditNotify(pool)
 
 	return http.StatusOK, "", gin.H{
 		"status":       status,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -216,20 +217,34 @@ func MobileLiveryQuotaGet(pool *pgxpool.Pool) gin.HandlerFunc {
 func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
+		uid := middleware.MustMobileUID(c)
 		q := strings.TrimSpace(c.Query("q"))
 		sortMode := strings.TrimSpace(c.DefaultQuery("sort", ""))
 		if sortMode == "" {
 			if q != "" {
 				sortMode = "relevance"
 			} else {
-				sortMode = "downloads"
+				sortMode = "recommended"
 			}
 		}
-		if sortMode != "relevance" && sortMode != "updated" && sortMode != "downloads" {
-			sortMode = "downloads"
+		switch sortMode {
+		case "recommended", "relevance", "updated", "downloads":
+		default:
+			if q != "" {
+				sortMode = "relevance"
+			} else {
+				sortMode = "recommended"
+			}
+		}
+		if q != "" && sortMode == "recommended" {
+			sortMode = "relevance"
+		}
+		if q == "" && sortMode == "relevance" {
+			sortMode = "recommended"
 		}
 
 		typeFilter := strings.TrimSpace(c.DefaultQuery("type", "all"))
+		yearFilterStr := strings.TrimSpace(c.DefaultQuery("year", "all"))
 		eraFilter := strings.TrimSpace(c.DefaultQuery("era", "all"))
 		limit, offset := parsePagination(c, 20, 50)
 
@@ -241,6 +256,11 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		switch typeFilter {
+		case "real":
+			where = append(where, "p.category IN ('real_regular', 'real_special')")
+		case "fictional":
+			where = append(where, "p.category = 'fictional'")
+		// Legacy filters kept for older clients compatibility.
 		case "pack":
 			where = append(where, "p.pack_kind IN ('full_set', 'pack')")
 		case "livery":
@@ -249,6 +269,12 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 			where = append(where, "EXISTS (SELECT 1 FROM livery_items i WHERE i.pack_id = p.id AND i.slot_type IN ('helmet_1', 'helmet_2'))")
 		case "suit":
 			where = append(where, "EXISTS (SELECT 1 FROM livery_items i WHERE i.pack_id = p.id AND i.slot_type = 'suit')")
+		}
+
+		if yearFilterStr != "" && yearFilterStr != "all" {
+			if yVal, err := strconv.Atoi(yearFilterStr); err == nil && yVal >= 1950 && yVal <= 2099 {
+				where = append(where, fmt.Sprintf("p.season_year = %s", addArg(int16(yVal))))
+			}
 		}
 
 		switch eraFilter {
@@ -298,10 +324,11 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 			where = append(where, fmt.Sprintf(`(
 				p.title ILIKE %s
 				OR p.search_text ILIKE %s
+				OR EXISTS (SELECT 1 FROM livery_items li WHERE li.pack_id = p.id AND (li.display_team_name ILIKE %s OR li.driver_name ILIKE %s))
 				OR %s
 				OR %s
 				OR %s
-			)`, qLikeArg, qLikeArg, matchAllTokens, fuzzyClause, matchAny))
+			)`, qLikeArg, qLikeArg, qLikeArg, qLikeArg, matchAllTokens, fuzzyClause, matchAny))
 		}
 
 		whereSQL := ""
@@ -313,6 +340,41 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 		countSQL := "SELECT COUNT(*) FROM livery_packs p " + whereSQL
 		if err := pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "查询涂装总数失败")
+			return
+		}
+
+		type marketCard struct {
+			ID            string  `json:"id"`
+			Category      string  `json:"category"`
+			PackKind      string  `json:"pack_kind"`
+			IsOriginal    bool    `json:"is_original"`
+			Era           *int16  `json:"era"`
+			SeasonYear    *int16  `json:"season_year"`
+			GPID          *int    `json:"gp_id"`
+			GPName        string  `json:"gp_name"`
+			Title         string  `json:"title"`
+			CoverURL      string  `json:"cover_url"`
+			CoverVersion  int64   `json:"cover_version"`
+			BundleVersion int64   `json:"bundle_version"`
+			DownloadCount int64   `json:"download_count"`
+			OwnerUserID   string  `json:"owner_user_id"`
+			OwnerUsername string  `json:"owner_username"`
+			UpdatedAt     string  `json:"updated_at"`
+			ItemCount     int     `json:"item_count"`
+			HasLivery     bool    `json:"has_livery"`
+			HasSuit       bool    `json:"has_suit"`
+			HasHelmet     bool    `json:"has_helmet"`
+			Eras          []int16 `json:"eras"`
+		}
+
+		// Personalized recommendation branch (browse mode only, no search query).
+		if q == "" && sortMode == "recommended" {
+			pageIDs := loadRecommendedPackPage(ctx, pool, uid, whereSQL, args, offset, limit)
+			items := fetchMarketCardsByIDs(ctx, pool, pageIDs)
+			c.JSON(http.StatusOK, gin.H{
+				"total": total,
+				"items": items,
+			})
 			return
 		}
 
@@ -391,30 +453,6 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		defer rows.Close()
 
-		type marketCard struct {
-			ID            string  `json:"id"`
-			Category      string  `json:"category"`
-			PackKind      string  `json:"pack_kind"`
-			IsOriginal    bool    `json:"is_original"`
-			Era           *int16  `json:"era"`
-			SeasonYear    *int16  `json:"season_year"`
-			GPID          *int    `json:"gp_id"`
-			GPName        string  `json:"gp_name"`
-			Title         string  `json:"title"`
-			CoverURL      string  `json:"cover_url"`
-			CoverVersion  int64   `json:"cover_version"`
-			BundleVersion int64   `json:"bundle_version"`
-			DownloadCount int64   `json:"download_count"`
-			OwnerUserID   string  `json:"owner_user_id"`
-			OwnerUsername string  `json:"owner_username"`
-			UpdatedAt     string  `json:"updated_at"`
-			ItemCount     int     `json:"item_count"`
-			HasLivery     bool    `json:"has_livery"`
-			HasSuit       bool    `json:"has_suit"`
-			HasHelmet     bool    `json:"has_helmet"`
-			Eras          []int16 `json:"eras"`
-		}
-
 		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
 		items := make([]marketCard, 0, limit)
 		for rows.Next() {
@@ -469,6 +507,267 @@ func MobileLiveryMarket(pool *pgxpool.Pool) gin.HandlerFunc {
 			"items": items,
 		})
 	}
+}
+
+type liveryMarketCardResp struct {
+	ID            string  `json:"id"`
+	Category      string  `json:"category"`
+	PackKind      string  `json:"pack_kind"`
+	IsOriginal    bool    `json:"is_original"`
+	Era           *int16  `json:"era"`
+	SeasonYear    *int16  `json:"season_year"`
+	GPID          *int    `json:"gp_id"`
+	GPName        string  `json:"gp_name"`
+	Title         string  `json:"title"`
+	CoverURL      string  `json:"cover_url"`
+	CoverVersion  int64   `json:"cover_version"`
+	BundleVersion int64   `json:"bundle_version"`
+	DownloadCount int64   `json:"download_count"`
+	OwnerUserID   string  `json:"owner_user_id"`
+	OwnerUsername string  `json:"owner_username"`
+	UpdatedAt     string  `json:"updated_at"`
+	ItemCount     int     `json:"item_count"`
+	HasLivery     bool    `json:"has_livery"`
+	HasSuit       bool    `json:"has_suit"`
+	HasHelmet     bool    `json:"has_helmet"`
+	Eras          []int16 `json:"eras"`
+}
+
+func loadRecommendedPackPage(ctx context.Context, pool *pgxpool.Pool, uid uuid.UUID, whereSQL string, baseArgs []any, offset, limit int) []uuid.UUID {
+	recArgs := append(append([]any{}, baseArgs...), uid)
+	uidArg := fmt.Sprintf("$%d", len(recArgs))
+	candSQL := fmt.Sprintf(`
+		WITH cands AS (
+			SELECT
+				p.id, p.category, p.is_original, p.era, p.season_year, p.owner_user_id,
+				p.download_count, p.view_count, p.bundle_version, p.created_at, p.updated_at,
+				COALESCE(dl.downloaded_version, 0)::bigint AS dl_ver
+			FROM livery_packs p
+			LEFT JOIN livery_pack_downloads dl ON dl.pack_id = p.id AND dl.user_id = %s
+			%s
+			ORDER BY p.download_count DESC, p.updated_at DESC
+			LIMIT 300
+		),
+		istats AS (
+			SELECT
+				i.pack_id,
+				COUNT(*)::int AS item_count,
+				COALESCE(ARRAY_AGG(DISTINCT i.era ORDER BY i.era), '{}'::smallint[]) AS eras
+			FROM livery_items i
+			INNER JOIN cands c ON c.id = i.pack_id
+			GROUP BY i.pack_id
+		)
+		SELECT
+			c.id, c.category, c.is_original, c.era, c.season_year, c.owner_user_id,
+			c.download_count, c.view_count, COALESCE(s.item_count, 0),
+			COALESCE(s.eras, '{}'::smallint[]), c.bundle_version, c.created_at, c.updated_at, c.dl_ver
+		FROM cands c
+		LEFT JOIN istats s ON s.pack_id = c.id
+	`, uidArg, whereSQL)
+
+	rows, err := pool.Query(ctx, candSQL, recArgs...)
+	if err != nil {
+		return nil
+	}
+	candidates := make([]service.RecommendCandidate, 0, 64)
+	for rows.Next() {
+		var rc service.RecommendCandidate
+		if sErr := rows.Scan(
+			&rc.ID, &rc.Category, &rc.IsOriginal, &rc.Era, &rc.SeasonYear, &rc.OwnerUserID,
+			&rc.DownloadCount, &rc.ViewCount, &rc.ItemCount,
+			&rc.Eras, &rc.BundleVersion, &rc.CreatedAt, &rc.UpdatedAt, &rc.DownloadedVersion,
+		); sErr == nil {
+			candidates = append(candidates, rc)
+		}
+	}
+	rows.Close()
+
+	now := time.Now()
+	profile := service.NewUserRecommendProfile()
+	// Download signals (weight 3.0).
+	if dRows, dErr := pool.Query(ctx, `
+		SELECT p.category, p.era, p.season_year, p.owner_user_id, d.last_downloaded_at,
+		       COALESCE((SELECT ARRAY_AGG(DISTINCT i.era) FROM livery_items i WHERE i.pack_id = p.id), '{}'::smallint[])
+		FROM livery_pack_downloads d
+		JOIN livery_packs p ON p.id = d.pack_id
+		WHERE d.user_id = $1
+		ORDER BY d.last_downloaded_at DESC
+		LIMIT 60
+	`, uid); dErr == nil {
+		for dRows.Next() {
+			var cat string
+			var era, year *int16
+			var owner uuid.UUID
+			var ts time.Time
+			var eras []int16
+			if dRows.Scan(&cat, &era, &year, &owner, &ts, &eras) == nil {
+				days := max(0.0, now.Sub(ts).Hours()/24.0)
+				_ = days
+				profile.AddSignal(cat, era, eras, year, owner, 3.0)
+			}
+		}
+		dRows.Close()
+	}
+	// View signals (weight 1.0 with 21-day decay).
+	if vRows, vErr := pool.Query(ctx, `
+		SELECT p.category, p.era, p.season_year, p.owner_user_id, v.last_viewed_at,
+		       COALESCE((SELECT ARRAY_AGG(DISTINCT i.era) FROM livery_items i WHERE i.pack_id = p.id), '{}'::smallint[])
+		FROM livery_pack_views v
+		JOIN livery_packs p ON p.id = v.pack_id
+		WHERE v.user_id = $1 AND v.last_viewed_at > now() - interval '60 days'
+		ORDER BY v.last_viewed_at DESC
+		LIMIT 80
+	`, uid); vErr == nil {
+		for vRows.Next() {
+			var cat string
+			var era, year *int16
+			var owner uuid.UUID
+			var ts time.Time
+			var eras []int16
+			if vRows.Scan(&cat, &era, &year, &owner, &ts, &eras) == nil {
+				days := now.Sub(ts).Hours() / 24.0
+				if days < 0 {
+					days = 0
+				}
+				w := math.Exp(-days / 21.0)
+				profile.AddSignal(cat, era, eras, year, owner, w)
+			}
+		}
+		vRows.Close()
+	}
+
+	ranked := service.RankLiveryCandidates(candidates, profile, uid, now)
+	if offset >= len(ranked) {
+		return nil
+	}
+	end := offset + limit
+	if end > len(ranked) {
+		end = len(ranked)
+	}
+	return ranked[offset:end]
+}
+
+func fetchMarketCardsByIDs(ctx context.Context, pool *pgxpool.Pool, ids []uuid.UUID) []liveryMarketCardResp {
+	if len(ids) == 0 {
+		return []liveryMarketCardResp{}
+	}
+	rows, err := pool.Query(ctx, `
+		WITH item_stats AS (
+			SELECT
+				i.pack_id,
+				COUNT(*)::int AS item_count,
+				BOOL_OR(i.slot_type = 'livery') AS has_livery,
+				BOOL_OR(i.slot_type = 'suit') AS has_suit,
+				BOOL_OR(i.slot_type IN ('helmet_1', 'helmet_2')) AS has_helmet,
+				COALESCE(ARRAY_AGG(DISTINCT i.era ORDER BY i.era), '{}'::smallint[]) AS eras
+			FROM livery_items i
+			WHERE i.pack_id = ANY($1)
+			GROUP BY i.pack_id
+		)
+		SELECT
+			p.id, p.category, p.pack_kind, p.is_original, p.era, p.season_year, p.gp_id,
+			COALESCE(g.gp_name, ''), p.title, p.cover_key, p.cover_backend,
+			p.cover_version, p.bundle_version, p.download_count,
+			p.owner_user_id, COALESCE(u.username, ''), p.updated_at,
+			COALESCE(s.item_count, 0),
+			COALESCE(s.has_livery, FALSE),
+			COALESCE(s.has_suit, FALSE),
+			COALESCE(s.has_helmet, FALSE),
+			COALESCE(s.eras, '{}'::smallint[])
+		FROM livery_packs p
+		LEFT JOIN livery_gp_catalog g ON g.id = p.gp_id
+		LEFT JOIN users u ON u.id = p.owner_user_id
+		LEFT JOIN item_stats s ON s.pack_id = p.id
+		WHERE p.id = ANY($1)
+	`, ids)
+	if err != nil {
+		return []liveryMarketCardResp{}
+	}
+	defer rows.Close()
+
+	urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
+	byID := make(map[uuid.UUID]liveryMarketCardResp, len(ids))
+	for rows.Next() {
+		var id, ownerID uuid.UUID
+		var category, packKind, gpName, title, coverKey, coverBackend, ownerName string
+		var isOrig bool
+		var era, seasonYear *int16
+		var gpID *int
+		var coverVer, bundleVer, dlCount int64
+		var updatedAt time.Time
+		var itemCount int
+		var hasLiv, hasSuit, hasHelm bool
+		var eras []int16
+		if err := rows.Scan(
+			&id, &category, &packKind, &isOrig, &era, &seasonYear, &gpID,
+			&gpName, &title, &coverKey, &coverBackend,
+			&coverVer, &bundleVer, &dlCount,
+			&ownerID, &ownerName, &updatedAt,
+			&itemCount, &hasLiv, &hasSuit, &hasHelm, &eras,
+		); err != nil {
+			continue
+		}
+		byID[id] = liveryMarketCardResp{
+			ID:            id.String(),
+			Category:      category,
+			PackKind:      packKind,
+			IsOriginal:    isOrig,
+			Era:           era,
+			SeasonYear:    seasonYear,
+			GPID:          gpID,
+			GPName:        gpName,
+			Title:         title,
+			CoverURL:      urlResolver.PreviewURL(coverKey, coverBackend),
+			CoverVersion:  coverVer,
+			BundleVersion: bundleVer,
+			DownloadCount: dlCount,
+			OwnerUserID:   ownerID.String(),
+			OwnerUsername: ownerName,
+			UpdatedAt:     common.FormatBeijing(updatedAt),
+			ItemCount:     itemCount,
+			HasLivery:     hasLiv,
+			HasSuit:       hasSuit,
+			HasHelmet:     hasHelm,
+			Eras:          eras,
+		}
+	}
+	out := make([]liveryMarketCardResp, 0, len(ids))
+	for _, id := range ids {
+		if card, ok := byID[id]; ok {
+			out = append(out, card)
+		}
+	}
+	return out
+}
+
+func recordLiveryPackViewAsync(pool *pgxpool.Pool, packID, uid uuid.UUID) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var bumped bool
+		err := pool.QueryRow(ctx, `
+			INSERT INTO livery_pack_views (pack_id, user_id, view_count, first_viewed_at, last_viewed_at)
+			VALUES ($1, $2, 1, now(), now())
+			ON CONFLICT (pack_id, user_id) DO UPDATE
+			SET view_count = CASE
+					WHEN livery_pack_views.last_viewed_at < now() - interval '60 seconds'
+					THEN livery_pack_views.view_count + 1
+					ELSE livery_pack_views.view_count
+				END,
+				last_viewed_at = now()
+			RETURNING (xmax = 0) OR (view_count > 1 AND last_viewed_at >= now() - interval '1 second')
+		`, packID, uid).Scan(&bumped)
+		if err != nil {
+			return
+		}
+		// Only increment pack total view_count once per 60s cooldown window per user.
+		_, _ = pool.Exec(ctx, `
+			UPDATE livery_packs p
+			SET view_count = COALESCE((SELECT SUM(v.view_count) FROM livery_pack_views v WHERE v.pack_id = p.id), 0)
+			WHERE p.id = $1
+		`, packID)
+		_ = bumped
+	}()
 }
 
 // MobileLiveryPackDetail handles GET /v1/liveries/packs/:id.
@@ -552,6 +851,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			packID.String(), bundleVer, updatedAt.UnixNano(), dlCount, myVer, isMod, hasPendingUpdate,
 			ownerID == uid, totalBlobSize, uniqueAuthorCount, lastUpdateNote, isEditLocked, editLockMessage, title)
 		etag := computeShortETag([]byte(etagSeed))
+		recordLiveryPackViewAsync(pool, packID, uid)
 		if headerMatchesETag(c, etag) {
 			c.Header("ETag", etag)
 			c.Header("Cache-Control", "private, no-cache")
@@ -562,6 +862,7 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		rows, err := pool.Query(ctx, `
 			SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
 			       i.paint_metallic, i.finish_matte, i.canonical_name,
+			       i.display_team_id, i.display_team_name, i.driver_id, i.driver_name,
 			       i.preview_key, i.storage_backend, i.blob_sha256, i.blob_size,
 			       i.item_version, i.author_user_id, COALESCE(u.username, ''), i.updated_at
 			FROM livery_items i
@@ -576,24 +877,28 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		defer rows.Close()
 
 		type detailItem struct {
-			ID             string `json:"id"`
-			Era            int16  `json:"era"`
-			EraName        string `json:"era_name"`
-			TeamID         int16  `json:"team_id"`
-			TeamName       string `json:"team_name"`
-			SlotType       string `json:"slot_type"`
-			SlotLabel      string `json:"slot_label"`
-			CarOrDriverID  int16  `json:"car_or_driver_id"`
-			PaintMetallic  int16  `json:"paint_metallic"`
-			FinishMatte    int16  `json:"finish_matte"`
-			CanonicalName  string `json:"canonical_name"`
-			PreviewURL     string `json:"preview_url"`
-			BlobSHA256     string `json:"blob_sha256"`
-			BlobSize       int    `json:"blob_size"`
-			ItemVersion    int64  `json:"item_version"`
-			AuthorUserID   string `json:"author_user_id"`
-			AuthorUsername string `json:"author_username"`
-			UpdatedAt      string `json:"updated_at"`
+			ID              string `json:"id"`
+			Era             int16  `json:"era"`
+			EraName         string `json:"era_name"`
+			TeamID          int16  `json:"team_id"`
+			TeamName        string `json:"team_name"`
+			DisplayTeamID   string `json:"display_team_id"`
+			DisplayTeamName string `json:"display_team_name"`
+			DriverID        string `json:"driver_id"`
+			DriverName      string `json:"driver_name"`
+			SlotType        string `json:"slot_type"`
+			SlotLabel       string `json:"slot_label"`
+			CarOrDriverID   int16  `json:"car_or_driver_id"`
+			PaintMetallic   int16  `json:"paint_metallic"`
+			FinishMatte     int16  `json:"finish_matte"`
+			CanonicalName   string `json:"canonical_name"`
+			PreviewURL      string `json:"preview_url"`
+			BlobSHA256      string `json:"blob_sha256"`
+			BlobSize        int    `json:"blob_size"`
+			ItemVersion     int64  `json:"item_version"`
+			AuthorUserID    string `json:"author_user_id"`
+			AuthorUsername  string `json:"author_username"`
+			UpdatedAt       string `json:"updated_at"`
 		}
 
 		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
@@ -603,13 +908,14 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		for rows.Next() {
 			var iid, aUID uuid.UUID
 			var iEra, teamID, carDrvID, paintM, finishM int16
-			var slotType, canon, prevKey, backend, sha, aName string
+			var slotType, canon, dispTeamID, dispTeamName, drvID, drvName, prevKey, backend, sha, aName string
 			var bSize int
 			var itemVer int64
 			var iUpdated time.Time
 			if err := rows.Scan(
 				&iid, &iEra, &teamID, &slotType, &carDrvID,
 				&paintM, &finishM, &canon,
+				&dispTeamID, &dispTeamName, &drvID, &drvName,
 				&prevKey, &backend, &sha, &bSize,
 				&itemVer, &aUID, &aName, &iUpdated,
 			); err != nil {
@@ -627,24 +933,28 @@ func MobileLiveryPackDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 				}
 			}
 			items = append(items, detailItem{
-				ID:             iid.String(),
-				Era:            iEra,
-				EraName:        constant.EraShortName(iEra),
-				TeamID:         teamID,
-				TeamName:       teamName,
-				SlotType:       slotType,
-				SlotLabel:      constant.SlotLabel(slotType),
-				CarOrDriverID:  carDrvID,
-				PaintMetallic:  paintM,
-				FinishMatte:    finishM,
-				CanonicalName:  canon,
-				PreviewURL:     urlResolver.PreviewURL(prevKey, backend),
-				BlobSHA256:     sha,
-				BlobSize:       bSize,
-				ItemVersion:    itemVer,
-				AuthorUserID:   aUID.String(),
-				AuthorUsername: aName,
-				UpdatedAt:      common.FormatBeijing(iUpdated),
+				ID:              iid.String(),
+				Era:             iEra,
+				EraName:         constant.EraShortName(iEra),
+				TeamID:          teamID,
+				TeamName:        teamName,
+				DisplayTeamID:   dispTeamID,
+				DisplayTeamName: dispTeamName,
+				DriverID:        drvID,
+				DriverName:      drvName,
+				SlotType:        slotType,
+				SlotLabel:       constant.SlotDisplayLabel(slotType, drvName),
+				CarOrDriverID:   carDrvID,
+				PaintMetallic:   paintM,
+				FinishMatte:     finishM,
+				CanonicalName:   canon,
+				PreviewURL:      urlResolver.PreviewURL(prevKey, backend),
+				BlobSHA256:      sha,
+				BlobSize:        bSize,
+				ItemVersion:     itemVer,
+				AuthorUserID:    aUID.String(),
+				AuthorUsername:  aName,
+				UpdatedAt:       common.FormatBeijing(iUpdated),
 			})
 		}
 
@@ -1730,23 +2040,41 @@ func MobileLiveryUploadSlotFile(pool *pgxpool.Pool, garage *service.GarageConfig
 		if meta.SeasonYear != nil {
 			yearVal = *meta.SeasonYear
 		}
+		displayTeamID := strings.TrimSpace(c.PostForm("display_team_id"))
+		displayTeamName := ""
+		if displayTeamID != "" {
+			if name, ok := constant.LookupHistoryConstructorName(displayTeamID); ok {
+				displayTeamName = name
+			}
+		}
+		driverID := strings.TrimSpace(c.PostForm("driver_id"))
+		driverName := ""
+		if driverID != "" {
+			if name, ok := constant.LookupHistoryDriverName(driverID); ok {
+				driverName = name
+			}
+		}
 		canonName := constant.BuildCanonicalName(int16(eraInt), int16(teamInt), slotType, yearVal, meta.GPSlug)
 		newItem := model.StagedSubmissionItem{
-			SlotKey:        slotKey,
-			Era:            int16(eraInt),
-			TeamID:         int16(teamInt),
-			SlotType:       slotType,
-			CarOrDriverID:  carOrDriverID,
-			PaintMetallic:  paintMetallic,
-			FinishMatte:    finishMatte,
-			Width:          processed.Width,
-			Height:         processed.Height,
-			CanonicalName:  canonName,
-			PreviewKey:     previewKey,
-			BlobKey:        blobKey,
-			StorageBackend: backend,
-			BlobSHA256:     processed.BlobSHA256,
-			BlobSize:       processed.BlobSize,
+			SlotKey:         slotKey,
+			Era:             int16(eraInt),
+			TeamID:          int16(teamInt),
+			SlotType:        slotType,
+			CarOrDriverID:   carOrDriverID,
+			PaintMetallic:   paintMetallic,
+			FinishMatte:     finishMatte,
+			Width:           processed.Width,
+			Height:          processed.Height,
+			CanonicalName:   canonName,
+			PreviewKey:      previewKey,
+			BlobKey:         blobKey,
+			StorageBackend:  backend,
+			BlobSHA256:      processed.BlobSHA256,
+			BlobSize:        processed.BlobSize,
+			DisplayTeamID:   displayTeamID,
+			DisplayTeamName: displayTeamName,
+			DriverID:        driverID,
+			DriverName:      driverName,
 		}
 
 		// Lock row to merge items_json safely even under concurrent uploads.
@@ -1848,8 +2176,10 @@ func MobileLiveryUpdateSlotFlags(pool *pgxpool.Pool, garage *service.GarageConfi
 		}
 		slotKey := strings.TrimSpace(c.Param("slot_key"))
 		var req struct {
-			PaintMetallic int16 `json:"paint_metallic"`
-			FinishMatte   int16 `json:"finish_matte"`
+			PaintMetallic *int16  `json:"paint_metallic"`
+			FinishMatte   *int16  `json:"finish_matte"`
+			DisplayTeamID *string `json:"display_team_id"`
+			DriverID      *string `json:"driver_id"`
 		}
 		if err := common.DecodeJSON(c.Request.Body, &req); err != nil {
 			common.MobileError(c, http.StatusBadRequest, "参数错误")
@@ -1890,15 +2220,37 @@ func MobileLiveryUpdateSlotFlags(pool *pgxpool.Pool, garage *service.GarageConfi
 		found := false
 		for i := range items {
 			if items[i].SlotKey == slotKey {
-				if req.PaintMetallic == 1 {
-					items[i].PaintMetallic = 1
-				} else {
-					items[i].PaintMetallic = 0
+				if req.PaintMetallic != nil {
+					if *req.PaintMetallic == 1 {
+						items[i].PaintMetallic = 1
+					} else {
+						items[i].PaintMetallic = 0
+					}
 				}
-				if req.FinishMatte == 1 {
-					items[i].FinishMatte = 1
-				} else {
-					items[i].FinishMatte = 0
+				if req.FinishMatte != nil {
+					if *req.FinishMatte == 1 {
+						items[i].FinishMatte = 1
+					} else {
+						items[i].FinishMatte = 0
+					}
+				}
+				if req.DisplayTeamID != nil {
+					dt := strings.TrimSpace(*req.DisplayTeamID)
+					items[i].DisplayTeamID = dt
+					if dt != "" {
+						items[i].DisplayTeamName, _ = constant.LookupHistoryConstructorName(dt)
+					} else {
+						items[i].DisplayTeamName = ""
+					}
+				}
+				if req.DriverID != nil {
+					dv := strings.TrimSpace(*req.DriverID)
+					items[i].DriverID = dv
+					if dv != "" {
+						items[i].DriverName, _ = constant.LookupHistoryDriverName(dv)
+					} else {
+						items[i].DriverName = ""
+					}
 				}
 				found = true
 				break
@@ -2181,9 +2533,50 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 				if _, reup := stagedSet[fo.SlotKey]; reup {
 					continue
 				}
-				if li, ok := liveMap[fo.SlotKey]; ok && (li.PaintMetallic != fo.PaintMetallic || li.FinishMatte != fo.FinishMatte) {
+				if li, ok := liveMap[fo.SlotKey]; ok && (li.PaintMetallic != fo.PaintMetallic || li.FinishMatte != fo.FinishMatte ||
+					(fo.DisplayTeamID != "" && fo.DisplayTeamID != li.DisplayTeamID) ||
+					(fo.DriverID != "" && fo.DriverID != li.DriverID)) {
 					flagDiff = true
 					break
+				}
+			}
+			// Cross-team display team uniqueness check against kept live items in same pack.
+			if constant.NeedsDisplayTeamSplit(normalizedMeta.Category, normalizedMeta.SeasonYear) {
+				flagByKey := make(map[string]model.SlotFlagOverride, len(normalizedMeta.FlagOverrides))
+				for _, fo := range normalizedMeta.FlagOverrides {
+					flagByKey[fo.SlotKey] = fo
+				}
+				stagedByKey := make(map[string]model.StagedSubmissionItem, len(items))
+				for _, it := range items {
+					stagedByKey[it.SlotKey] = it
+				}
+				m2d := map[int16]string{}
+				d2m := map[string]int16{}
+				for key := range resultingKeys {
+					var tid int16
+					var dt string
+					if it, ok := stagedByKey[key]; ok {
+						tid, dt = it.TeamID, strings.TrimSpace(it.DisplayTeamID)
+					} else if li, ok := liveMap[key]; ok {
+						tid = li.TeamID
+						dt = strings.TrimSpace(li.DisplayTeamID)
+						if fo, hasFo := flagByKey[key]; hasFo && strings.TrimSpace(fo.DisplayTeamID) != "" {
+							dt = strings.TrimSpace(fo.DisplayTeamID)
+						}
+					}
+					if dt == "" {
+						continue
+					}
+					if prev, ok := m2d[tid]; ok && prev != dt {
+						common.MobileError(c, http.StatusBadRequest, "同一模型车队的槽位必须对应同一涂装车队")
+						return
+					}
+					if prevM, ok := d2m[dt]; ok && prevM != tid {
+						common.MobileError(c, http.StatusBadRequest, "同一涂装包内不同的模型车队不能配对同一涂装车队")
+						return
+					}
+					m2d[tid] = dt
+					d2m[dt] = tid
 				}
 			}
 			descChanged := normalizedMeta.DescriptionProvided && normalizedMeta.Description != liveDesc
@@ -2258,6 +2651,7 @@ func MobileLiverySubmitDraft(pool *pgxpool.Pool, garage *service.GarageConfig) g
 		keepKeys := collectDraftObjectKeys(itemsRaw, proofsRaw)
 		backupKeys := collectBackupObjectKeys(backupRaw)
 		deleteStagingKeysNotInSet(pool, garage, backupKeys, keepKeys)
+		service.ScheduleLiveryAuditNotify(pool)
 
 		c.JSON(http.StatusOK, gin.H{
 			"submission_id": subID.String(),
@@ -2458,17 +2852,21 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 					previewURLs = append(previewURLs, prevURL)
 				}
 				slotPreviews = append(slotPreviews, gin.H{
-					"slot_key":       s.SlotKey,
-					"era":            s.Era,
-					"team_id":        s.TeamID,
-					"team_name":      teamName,
-					"slot_type":      s.SlotType,
-					"slot_label":     constant.SlotLabel(s.SlotType),
-					"paint_metallic": s.PaintMetallic,
-					"finish_matte":   s.FinishMatte,
-					"width":          s.Width,
-					"height":         s.Height,
-					"preview_url":    prevURL,
+					"slot_key":          s.SlotKey,
+					"era":               s.Era,
+					"team_id":           s.TeamID,
+					"team_name":         teamName,
+					"display_team_id":   s.DisplayTeamID,
+					"display_team_name": s.DisplayTeamName,
+					"driver_id":         s.DriverID,
+					"driver_name":       s.DriverName,
+					"slot_type":         s.SlotType,
+					"slot_label":        constant.SlotDisplayLabel(s.SlotType, s.DriverName),
+					"paint_metallic":    s.PaintMetallic,
+					"finish_matte":      s.FinishMatte,
+					"width":             s.Width,
+					"height":            s.Height,
+					"preview_url":       prevURL,
 				})
 			}
 
@@ -2496,17 +2894,21 @@ func MobileLiveryMySubmissions(pool *pgxpool.Pool, garage *service.GarageConfig)
 							teamName = t.TeamName
 						}
 						slotPreviews = append(slotPreviews, gin.H{
-							"slot_key":       li.SlotKey,
-							"era":            li.Era,
-							"team_id":        li.TeamID,
-							"team_name":      teamName,
-							"slot_type":      li.SlotType,
-							"slot_label":     constant.SlotLabel(li.SlotType),
-							"paint_metallic": li.PaintMetallic,
-							"finish_matte":   li.FinishMatte,
-							"width":          0,
-							"height":         0,
-							"preview_url":    u,
+							"slot_key":          li.SlotKey,
+							"era":               li.Era,
+							"team_id":           li.TeamID,
+							"team_name":         teamName,
+							"display_team_id":   li.DisplayTeamID,
+							"display_team_name": li.DisplayTeamName,
+							"driver_id":         li.DriverID,
+							"driver_name":       li.DriverName,
+							"slot_type":         li.SlotType,
+							"slot_label":        constant.SlotDisplayLabel(li.SlotType, li.DriverName),
+							"paint_metallic":    li.PaintMetallic,
+							"finish_matte":      li.FinishMatte,
+							"width":             0,
+							"height":            0,
+							"preview_url":       u,
 						})
 					}
 				}
@@ -3027,6 +3429,7 @@ func MobileLiveryDeleteSubmission(pool *pgxpool.Pool, garage *service.GarageConf
 			keysToDelete[k] = struct{}{}
 		}
 		deleteStagingKeysNotInSet(pool, garage, keysToDelete, nil)
+		service.ScheduleLiveryAuditNotify(pool)
 		c.Status(http.StatusNoContent)
 	}
 }
@@ -3097,10 +3500,14 @@ type livePackItemSnapshot struct {
 	TeamID         int16
 	SlotType       string
 	CarOrDriverID  int16
-	PaintMetallic  int16
-	FinishMatte    int16
-	CanonicalName  string
-	PreviewKey     string
+	PaintMetallic   int16
+	FinishMatte     int16
+	CanonicalName   string
+	DisplayTeamID   string
+	DisplayTeamName string
+	DriverID        string
+	DriverName      string
+	PreviewKey      string
 	BlobKey        string
 	StorageBackend string
 	BlobSHA256     string
@@ -3118,6 +3525,7 @@ func loadLivePackItems(ctx context.Context, q liveryRowQuerier, packID uuid.UUID
 	rows, err := q.Query(ctx, `
 		SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
 		       i.paint_metallic, i.finish_matte, i.canonical_name,
+		       i.display_team_id, i.display_team_name, i.driver_id, i.driver_name,
 		       i.preview_key, i.blob_key, i.storage_backend, i.blob_sha256, i.blob_size,
 		       i.item_version, i.author_user_id, COALESCE(u.username, '')
 		FROM livery_items i
@@ -3136,6 +3544,7 @@ func loadLivePackItems(ctx context.Context, q liveryRowQuerier, packID uuid.UUID
 		if err := rows.Scan(
 			&it.ID, &it.Era, &it.TeamID, &it.SlotType, &it.CarOrDriverID,
 			&it.PaintMetallic, &it.FinishMatte, &it.CanonicalName,
+			&it.DisplayTeamID, &it.DisplayTeamName, &it.DriverID, &it.DriverName,
 			&it.PreviewKey, &it.BlobKey, &it.StorageBackend, &it.BlobSHA256, &it.BlobSize,
 			&it.ItemVersion, &it.AuthorUserID, &it.AuthorUsername,
 		); err != nil {
@@ -3182,10 +3591,24 @@ func sanitizeSubmissionEdits(deletedKeys []string, flagOverrides []model.SlotFla
 		if _, exists := flagMap[k]; !exists {
 			flagOrder = append(flagOrder, k)
 		}
+		dispTID := strings.TrimSpace(fo.DisplayTeamID)
+		dispTName := ""
+		if dispTID != "" {
+			dispTName, _ = constant.LookupHistoryConstructorName(dispTID)
+		}
+		drvID := strings.TrimSpace(fo.DriverID)
+		drvName := ""
+		if drvID != "" {
+			drvName, _ = constant.LookupHistoryDriverName(drvID)
+		}
 		flagMap[k] = model.SlotFlagOverride{
-			SlotKey:       k,
-			PaintMetallic: pm,
-			FinishMatte:   fm,
+			SlotKey:         k,
+			PaintMetallic:   pm,
+			FinishMatte:     fm,
+			DisplayTeamID:   dispTID,
+			DisplayTeamName: dispTName,
+			DriverID:        drvID,
+			DriverName:      drvName,
 		}
 	}
 	slices.Sort(flagOrder)
@@ -3203,6 +3626,7 @@ func buildModMergedSlots(
 	meta model.SubmissionMeta,
 	staged []model.StagedSubmissionItem,
 	liveItems []livePackItemSnapshot,
+	showAllFlagOverrides bool,
 ) ([]gin.H, []gin.H) {
 	liveByKey := make(map[string]livePackItemSnapshot, len(liveItems))
 	for _, li := range liveItems {
@@ -3247,8 +3671,12 @@ func buildModMergedSlots(
 			"era_name":           constant.EraShortName(s.Era),
 			"team_id":            s.TeamID,
 			"team_name":          teamName,
+			"display_team_id":    s.DisplayTeamID,
+			"display_team_name":  s.DisplayTeamName,
+			"driver_id":          s.DriverID,
+			"driver_name":        s.DriverName,
 			"slot_type":          s.SlotType,
-			"slot_label":         constant.SlotLabel(s.SlotType),
+			"slot_label":         constant.SlotDisplayLabel(s.SlotType, s.DriverName),
 			"car_or_driver":      s.CarOrDriverID,
 			"paint_metallic":     s.PaintMetallic,
 			"finish_matte":       s.FinishMatte,
@@ -3274,48 +3702,103 @@ func buildModMergedSlots(
 		livePrevURL := urlResolver.PreviewURL(li.PreviewKey, li.StorageBackend)
 		if _, deleted := delSet[li.SlotKey]; deleted {
 			deletedSlots = append(deletedSlots, gin.H{
-				"slot_key":        li.SlotKey,
-				"era":             li.Era,
-				"era_name":        constant.EraShortName(li.Era),
-				"team_id":         li.TeamID,
-				"team_name":       teamName,
-				"slot_type":       li.SlotType,
-				"slot_label":      constant.SlotLabel(li.SlotType),
-				"author_username": li.AuthorUsername,
-				"preview_url":     livePrevURL,
-				"paint_metallic":  li.PaintMetallic,
-				"finish_matte":    li.FinishMatte,
+				"slot_key":          li.SlotKey,
+				"era":               li.Era,
+				"era_name":          constant.EraShortName(li.Era),
+				"team_id":           li.TeamID,
+				"team_name":         teamName,
+				"display_team_id":   li.DisplayTeamID,
+				"display_team_name": li.DisplayTeamName,
+				"driver_id":         li.DriverID,
+				"driver_name":       li.DriverName,
+				"slot_type":         li.SlotType,
+				"slot_label":        constant.SlotDisplayLabel(li.SlotType, li.DriverName),
+				"author_username":   li.AuthorUsername,
+				"preview_url":       livePrevURL,
+				"paint_metallic":    li.PaintMetallic,
+				"finish_matte":      li.FinishMatte,
 			})
 			continue
 		}
 		pm, fm := li.PaintMetallic, li.FinishMatte
+		oldPM, oldFM := li.PaintMetallic, li.FinishMatte
+		dtid, dtname := li.DisplayTeamID, li.DisplayTeamName
+		oldDTName := li.DisplayTeamName
+		drvid, drvname := li.DriverID, li.DriverName
+		oldDrvName := li.DriverName
+		teamMetaChanged := false
+		driverMetaChanged := false
 		changeStatus := "kept"
-		if fo, ok := flagMap[li.SlotKey]; ok && (fo.PaintMetallic != pm || fo.FinishMatte != fm) {
-			pm = fo.PaintMetallic
-			fm = fo.FinishMatte
-			changeStatus = "updated_flags"
+		if fo, ok := flagMap[li.SlotKey]; ok {
+			if fo.OldPaintMetallic != nil {
+				oldPM = *fo.OldPaintMetallic
+			}
+			if fo.OldFinishMatte != nil {
+				oldFM = *fo.OldFinishMatte
+			}
+			if fo.OldDisplayTeamName != nil {
+				oldDTName = *fo.OldDisplayTeamName
+			}
+			if fo.OldDriverName != nil {
+				oldDrvName = *fo.OldDriverName
+			}
+			finishChanged := fo.PaintMetallic != oldPM || fo.FinishMatte != oldFM
+			teamMetaChanged = (fo.DisplayTeamID != "" && fo.DisplayTeamID != li.DisplayTeamID) ||
+				(fo.OldDisplayTeamName != nil && fo.DisplayTeamName != "" && fo.DisplayTeamName != *fo.OldDisplayTeamName)
+			driverMetaChanged = (fo.DriverID != "" && fo.DriverID != li.DriverID) ||
+				(fo.OldDriverName != nil && fo.DriverName != "" && fo.DriverName != *fo.OldDriverName)
+			metaChanged := teamMetaChanged || driverMetaChanged
+			if finishChanged || metaChanged || showAllFlagOverrides {
+				pm = fo.PaintMetallic
+				fm = fo.FinishMatte
+				if fo.DisplayTeamID != "" {
+					dtid, dtname = fo.DisplayTeamID, fo.DisplayTeamName
+				}
+				if fo.DriverID != "" {
+					drvid, drvname = fo.DriverID, fo.DriverName
+				}
+				if finishChanged || (showAllFlagOverrides && !metaChanged) {
+					changeStatus = "updated_flags"
+				} else {
+					changeStatus = "updated_meta"
+				}
+			}
+		}
+		oldURLForFlag := livePrevURL
+		if changeStatus == "updated_flags" && oldPM == pm && oldFM == fm {
+			oldURLForFlag = ""
+		} else if changeStatus == "updated_meta" {
+			oldURLForFlag = ""
 		}
 		entry := gin.H{
-			"slot_key":           li.SlotKey,
-			"era":                li.Era,
-			"era_name":           constant.EraShortName(li.Era),
-			"team_id":            li.TeamID,
-			"team_name":          teamName,
-			"slot_type":          li.SlotType,
-			"slot_label":         constant.SlotLabel(li.SlotType),
-			"car_or_driver":      li.CarOrDriverID,
-			"paint_metallic":     pm,
-			"finish_matte":       fm,
-			"width":              0,
-			"height":             0,
-			"change_status":      changeStatus,
-			"author_username":    li.AuthorUsername,
-			"preview_url":        livePrevURL,
-			"old_preview_url":    livePrevURL,
-			"old_paint_metallic": li.PaintMetallic,
-			"old_finish_matte":   li.FinishMatte,
+			"slot_key":              li.SlotKey,
+			"era":                   li.Era,
+			"era_name":              constant.EraShortName(li.Era),
+			"team_id":               li.TeamID,
+			"team_name":             teamName,
+			"display_team_id":       dtid,
+			"display_team_name":     dtname,
+			"old_display_team_name": oldDTName,
+			"display_team_changed":  teamMetaChanged,
+			"driver_id":             drvid,
+			"driver_name":           drvname,
+			"old_driver_name":       oldDrvName,
+			"driver_changed":        driverMetaChanged,
+			"slot_type":             li.SlotType,
+			"slot_label":            constant.SlotDisplayLabel(li.SlotType, drvname),
+			"car_or_driver":         li.CarOrDriverID,
+			"paint_metallic":        pm,
+			"finish_matte":          fm,
+			"width":                 0,
+			"height":                0,
+			"change_status":         changeStatus,
+			"author_username":       li.AuthorUsername,
+			"preview_url":           livePrevURL,
+			"old_preview_url":       oldURLForFlag,
+			"old_paint_metallic":    oldPM,
+			"old_finish_matte":      oldFM,
 		}
-		if changeStatus == "updated_flags" {
+		if changeStatus == "updated_flags" || changeStatus == "updated_meta" {
 			changedSlots = append(changedSlots, entry)
 		} else {
 			keptSlots = append(keptSlots, entry)
@@ -3331,6 +3814,7 @@ func buildModMergedSlots(
 // ── Moderator endpoints (/v1/liveries/mod/*) ──
 
 // MobileLiveryModQueue handles GET /v1/liveries/mod/submissions.
+// Supports scope=pending (default) | scope=history (paginated, visible to all moderators).
 func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -3345,19 +3829,49 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		releaseExpiredClaims(ctx, pool)
 
-		rows, err := pool.Query(ctx, `
-			SELECT s.id, s.submitter_id, COALESCE(su.username, ''), s.action_type, s.target_pack_id,
-			       s.status, s.meta_json, s.items_json, s.proof_images_json, p.is_original,
-			       s.claimed_by, COALESCE(cu.username, ''),
-			       s.claim_expires_at, s.created_at, s.updated_at
-			FROM livery_submissions s
-			LEFT JOIN livery_packs p ON p.id = s.target_pack_id
-			LEFT JOIN users su ON su.id = s.submitter_id
-			LEFT JOIN users cu ON cu.id = s.claimed_by
-			WHERE s.status IN ('pending', 'claimed')
-			ORDER BY (s.claimed_by = $1) DESC, s.status DESC, s.created_at ASC
-			LIMIT 100
-		`, uid)
+		scopeMode := strings.TrimSpace(c.DefaultQuery("scope", "pending"))
+		isHistory := scopeMode == "history"
+		limit, offset := parsePagination(c, 30, 100)
+
+		var total int64
+		var rows pgx.Rows
+		if isHistory {
+			_ = pool.QueryRow(ctx, `
+				SELECT COUNT(*) FROM livery_submissions
+				WHERE status IN ('approved', 'rejected_editable', 'deleted_violation', 'mod_removed')
+			`).Scan(&total)
+			rows, err = pool.Query(ctx, `
+				SELECT s.id, s.submitter_id, COALESCE(su.username, ''), s.action_type, s.target_pack_id,
+				       s.status, s.meta_json, s.items_json, s.proof_images_json, p.is_original, COALESCE(p.description, ''),
+				       s.claimed_by, COALESCE(cu.username, ''),
+				       s.claim_expires_at, s.created_at, s.updated_at,
+				       COALESCE(ru.username, ''), s.review_reason, s.penalty_kind, s.penalty_days, s.reviewed_at
+				FROM livery_submissions s
+				LEFT JOIN livery_packs p ON p.id = s.target_pack_id
+				LEFT JOIN users su ON su.id = s.submitter_id
+				LEFT JOIN users cu ON cu.id = s.claimed_by
+				LEFT JOIN users ru ON ru.id = s.reviewed_by
+				WHERE s.status IN ('approved', 'rejected_editable', 'deleted_violation', 'mod_removed')
+				ORDER BY COALESCE(s.reviewed_at, s.updated_at) DESC, s.id DESC
+				LIMIT $1 OFFSET $2
+			`, limit, offset)
+		} else {
+			rows, err = pool.Query(ctx, `
+				SELECT s.id, s.submitter_id, COALESCE(su.username, ''), s.action_type, s.target_pack_id,
+				       s.status, s.meta_json, s.items_json, s.proof_images_json, p.is_original, COALESCE(p.description, ''),
+				       s.claimed_by, COALESCE(cu.username, ''),
+				       s.claim_expires_at, s.created_at, s.updated_at,
+				       COALESCE(ru.username, ''), s.review_reason, s.penalty_kind, s.penalty_days, s.reviewed_at
+				FROM livery_submissions s
+				LEFT JOIN livery_packs p ON p.id = s.target_pack_id
+				LEFT JOIN users su ON su.id = s.submitter_id
+				LEFT JOIN users cu ON cu.id = s.claimed_by
+				LEFT JOIN users ru ON ru.id = s.reviewed_by
+				WHERE s.status IN ('pending', 'claimed')
+				ORDER BY (s.claimed_by = $1) DESC, s.status DESC, s.created_at ASC
+				LIMIT 100
+			`, uid)
+		}
 		if err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "查询审核队列失败")
 			return
@@ -3375,49 +3889,34 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 			staged       []model.StagedSubmissionItem
 			proofs       []model.ProofImageItem
 			packIsOrig   *bool
+			packDesc     string
 			claimedBy    *uuid.UUID
 			claimName    string
 			claimExp     *time.Time
 			createdAt    time.Time
 			updatedAt    time.Time
+			reviewedName string
+			reviewReason string
+			penaltyKind  string
+			penaltyDays  int
+			reviewedAt   *time.Time
 		}
 		var qRows []modQueueRow
 		for rows.Next() {
-			var id, subUID uuid.UUID
-			var subName, actionType, status, claimName string
-			var targetPackID, claimedBy *uuid.UUID
+			var r modQueueRow
 			var metaRaw, itemsRaw, proofsRaw []byte
-			var packIsOrig *bool
-			var claimExp *time.Time
-			var createdAt, updatedAt time.Time
 			if err := rows.Scan(
-				&id, &subUID, &subName, &actionType, &targetPackID,
-				&status, &metaRaw, &itemsRaw, &proofsRaw, &packIsOrig,
-				&claimedBy, &claimName, &claimExp, &createdAt, &updatedAt,
+				&r.id, &r.subUID, &r.subName, &r.actionType, &r.targetPackID,
+				&r.status, &metaRaw, &itemsRaw, &proofsRaw, &r.packIsOrig, &r.packDesc,
+				&r.claimedBy, &r.claimName, &r.claimExp, &r.createdAt, &r.updatedAt,
+				&r.reviewedName, &r.reviewReason, &r.penaltyKind, &r.penaltyDays, &r.reviewedAt,
 			); err != nil {
 				continue
 			}
-			var meta model.SubmissionMeta
-			_ = json.Unmarshal(metaRaw, &meta)
-			staged, _ := model.ParseStagedItemsJSON(itemsRaw)
-			proofs, _ := model.ParseProofImagesJSON(proofsRaw)
-			qRows = append(qRows, modQueueRow{
-				id:           id,
-				subUID:       subUID,
-				subName:      subName,
-				actionType:   actionType,
-				targetPackID: targetPackID,
-				status:       status,
-				meta:         meta,
-				staged:       staged,
-				proofs:       proofs,
-				packIsOrig:   packIsOrig,
-				claimedBy:    claimedBy,
-				claimName:    claimName,
-				claimExp:     claimExp,
-				createdAt:    createdAt,
-				updatedAt:    updatedAt,
-			})
+			_ = json.Unmarshal(metaRaw, &r.meta)
+			r.staged, _ = model.ParseStagedItemsJSON(itemsRaw)
+			r.proofs, _ = model.ParseProofImagesJSON(proofsRaw)
+			qRows = append(qRows, r)
 		}
 		rows.Close()
 
@@ -3432,7 +3931,7 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		out := make([]gin.H, 0, len(qRows))
 		for _, r := range qRows {
 			var liveItems []livePackItemSnapshot
-			if r.targetPackID != nil {
+			if r.targetPackID != nil && (!isHistory || r.status != "approved") {
 				if cached, ok := liveByPack[*r.targetPackID]; ok {
 					liveItems = cached
 				} else {
@@ -3443,7 +3942,7 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 					}
 				}
 			}
-			slots, deletedSlots := buildModMergedSlots(urlResolver, r.id, r.subName, r.meta, r.staged, liveItems)
+			slots, deletedSlots := buildModMergedSlots(urlResolver, r.id, r.subName, r.meta, r.staged, liveItems, false)
 			effectiveIsOrig := r.meta.IsOriginal
 			if r.packIsOrig != nil {
 				effectiveIsOrig = *r.packIsOrig
@@ -3458,34 +3957,55 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 				violations = []string{}
 			}
 
-			var expStr *string
+			var expStr, revAtStr *string
 			if r.claimExp != nil {
 				v := common.FormatBeijing(*r.claimExp)
 				expStr = &v
 			}
+			if r.reviewedAt != nil {
+				v := common.FormatBeijing(*r.reviewedAt)
+				revAtStr = &v
+			}
+			oldDesc := r.packDesc
+			if r.meta.OldDescription != nil {
+				oldDesc = *r.meta.OldDescription
+			} else if isHistory && r.status == "approved" {
+				oldDesc = ""
+			}
 			out = append(out, gin.H{
-				"id":                    r.id.String(),
-				"submitter_id":          r.subUID.String(),
-				"submitter_username":    r.subName,
-				"submitter_violations":  violations,
-				"action_type":           r.actionType,
-				"target_pack_id":        r.targetPackID,
-				"status":                r.status,
-				"meta":                  r.meta,
-				"is_original":           effectiveIsOrig,
-				"item_count":            len(slots),
-				"slots":                 slots,
-				"deleted_slots":         deletedSlots,
-				"proofs":                proofsOut,
-				"claimed_by":            r.claimedBy,
-				"claimed_username":      r.claimName,
-				"claimed_by_me":         r.claimedBy != nil && *r.claimedBy == uid,
-				"claim_expires_at":      expStr,
-				"created_at":            common.FormatBeijing(r.createdAt),
-				"updated_at":            common.FormatBeijing(r.updatedAt),
+				"id":                   r.id.String(),
+				"submitter_id":         r.subUID.String(),
+				"submitter_username":   r.subName,
+				"submitter_violations": violations,
+				"action_type":          r.actionType,
+				"target_pack_id":       r.targetPackID,
+				"status":               r.status,
+				"meta":                 r.meta,
+				"old_description":      oldDesc,
+				"is_original":          effectiveIsOrig,
+				"item_count":           len(slots),
+				"slots":                slots,
+				"deleted_slots":        deletedSlots,
+				"proofs":               proofsOut,
+				"claimed_by":           r.claimedBy,
+				"claimed_username":     r.claimName,
+				"claimed_by_me":        r.claimedBy != nil && *r.claimedBy == uid,
+				"claim_expires_at":     expStr,
+				"reviewed_username":    r.reviewedName,
+				"review_reason":        r.reviewReason,
+				"penalty_kind":         r.penaltyKind,
+				"penalty_days":         r.penaltyDays,
+				"reviewed_at":          revAtStr,
+				"is_history":           isHistory,
+				"created_at":           common.FormatBeijing(r.createdAt),
+				"updated_at":           common.FormatBeijing(r.updatedAt),
 			})
 		}
 
+		if isHistory {
+			c.JSON(http.StatusOK, gin.H{"total": total, "items": out})
+			return
+		}
 		payloadBytes, _ := json.Marshal(gin.H{"items": out})
 		etag := computeShortETag(payloadBytes)
 		if headerMatchesETag(c, etag) {
@@ -3497,6 +4017,131 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		c.Header("ETag", etag)
 		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "application/json; charset=utf-8", payloadBytes)
+	}
+}
+
+// MobileLiveryModSubmissionDetail handles GET /v1/liveries/mod/submissions/:id (pending or history read-only).
+func MobileLiveryModSubmissionDetail(pool *pgxpool.Pool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := c.Request.Context()
+		uid := middleware.MustMobileUID(c)
+		st, err := loadLiveryAccountState(ctx, pool, uid)
+		if err != nil {
+			common.MobileError(c, http.StatusUnauthorized, "用户不存在")
+			return
+		}
+		if !ensureCanUploadOrModerate(c, st, true) {
+			return
+		}
+		subID, err := uuid.Parse(c.Param("id"))
+		if err != nil {
+			common.MobileError(c, http.StatusBadRequest, "无效的审核单 ID")
+			return
+		}
+		var rSubUID uuid.UUID
+		var subName, actionType, status, packDesc, claimName, revName, revReason, pKind string
+		var targetPackID, claimedBy *uuid.UUID
+		var metaRaw, itemsRaw, proofsRaw []byte
+		var packIsOrig *bool
+		var claimExp, revAt *time.Time
+		var createdAt, updatedAt time.Time
+		var pDays int
+		err = pool.QueryRow(ctx, `
+			SELECT s.submitter_id, COALESCE(su.username, ''), s.action_type, s.target_pack_id,
+			       s.status, s.meta_json, s.items_json, s.proof_images_json, p.is_original, COALESCE(p.description, ''),
+			       s.claimed_by, COALESCE(cu.username, ''),
+			       s.claim_expires_at, s.created_at, s.updated_at,
+			       COALESCE(ru.username, ''), s.review_reason, s.penalty_kind, s.penalty_days, s.reviewed_at
+			FROM livery_submissions s
+			LEFT JOIN livery_packs p ON p.id = s.target_pack_id
+			LEFT JOIN users su ON su.id = s.submitter_id
+			LEFT JOIN users cu ON cu.id = s.claimed_by
+			LEFT JOIN users ru ON ru.id = s.reviewed_by
+			WHERE s.id = $1
+			  AND s.status IN ('pending', 'claimed', 'publishing', 'approved', 'rejected_editable', 'deleted_violation', 'mod_removed')
+		`, subID).Scan(
+			&rSubUID, &subName, &actionType, &targetPackID,
+			&status, &metaRaw, &itemsRaw, &proofsRaw, &packIsOrig, &packDesc,
+			&claimedBy, &claimName, &claimExp, &createdAt, &updatedAt,
+			&revName, &revReason, &pKind, &pDays, &revAt,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			common.MobileError(c, http.StatusNotFound, "审核单不存在")
+			return
+		}
+		if err != nil {
+			common.MobileError(c, http.StatusInternalServerError, "查询审核单失败")
+			return
+		}
+		var meta model.SubmissionMeta
+		_ = json.Unmarshal(metaRaw, &meta)
+		staged, _ := model.ParseStagedItemsJSON(itemsRaw)
+		proofs, _ := model.ParseProofImagesJSON(proofsRaw)
+		isHistory := status == "approved" || status == "rejected_editable" || status == "deleted_violation" || status == "mod_removed"
+
+		var liveItems []livePackItemSnapshot
+		if targetPackID != nil && (!isHistory || status != "approved" || len(meta.FlagOverrides) > 0) {
+			if loaded, lErr := loadLivePackItems(ctx, pool, *targetPackID); lErr == nil {
+				liveItems = loaded
+			}
+		}
+		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
+		slots, deletedSlots := buildModMergedSlots(urlResolver, subID, subName, meta, staged, liveItems, isHistory && status == "approved")
+		effectiveIsOrig := meta.IsOriginal
+		if packIsOrig != nil {
+			effectiveIsOrig = *packIsOrig
+		}
+		proofsOut := []gin.H{}
+		if targetPackID == nil {
+			proofsOut = buildProofEntries(subID, proofs, false)
+		}
+		violations := loadUsersViolationSummaries(ctx, pool, []uuid.UUID{rSubUID})[rSubUID]
+		if violations == nil {
+			violations = []string{}
+		}
+		var expStr, revAtStr *string
+		if claimExp != nil {
+			v := common.FormatBeijing(*claimExp)
+			expStr = &v
+		}
+		if revAt != nil {
+			v := common.FormatBeijing(*revAt)
+			revAtStr = &v
+		}
+		oldDesc := packDesc
+		if meta.OldDescription != nil {
+			oldDesc = *meta.OldDescription
+		} else if isHistory && status == "approved" {
+			oldDesc = ""
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"id":                   subID.String(),
+			"submitter_id":         rSubUID.String(),
+			"submitter_username":   subName,
+			"submitter_violations": violations,
+			"action_type":          actionType,
+			"target_pack_id":       targetPackID,
+			"status":               status,
+			"meta":                 meta,
+			"old_description":      oldDesc,
+			"is_original":          effectiveIsOrig,
+			"item_count":           len(slots),
+			"slots":                slots,
+			"deleted_slots":        deletedSlots,
+			"proofs":               proofsOut,
+			"claimed_by":           claimedBy,
+			"claimed_username":     claimName,
+			"claimed_by_me":        claimedBy != nil && *claimedBy == uid,
+			"claim_expires_at":     expStr,
+			"reviewed_username":    revName,
+			"review_reason":        revReason,
+			"penalty_kind":         pKind,
+			"penalty_days":         pDays,
+			"reviewed_at":          revAtStr,
+			"is_history":           isHistory,
+			"created_at":           common.FormatBeijing(createdAt),
+			"updated_at":           common.FormatBeijing(updatedAt),
+		})
 	}
 }
 
@@ -3890,6 +4535,7 @@ func executeSubmissionDecision(
 		model.WriteAppLog(pool, "info", "livery", "reject_livery", actorName,
 			fmt.Sprintf("打回涂装：%s（%s）", meta.Title, req.Reason),
 			map[string]any{"submission_id": subID.String()})
+		service.ScheduleLiveryAuditNotify(pool)
 		return http.StatusOK, "", gin.H{"status": "rejected_editable"}
 	}
 
@@ -3941,6 +4587,7 @@ func executeSubmissionDecision(
 			service.DeleteLiveryObject(context.Background(), pool, garage, pr.FullKey)
 			service.DeleteLiveryObject(context.Background(), pool, garage, pr.ThumbKey)
 		}
+		service.ScheduleLiveryAuditNotify(pool)
 		return http.StatusOK, "", gin.H{"status": "deleted_violation", "penalty_kind": req.PenaltyKind, "penalty_days": req.PenaltyDays}
 	}
 
@@ -4181,6 +4828,7 @@ func enqueueAsyncSubmissionPublish(pool *pgxpool.Pool, garage *service.GarageCon
 		model.WriteAppLog(pool, "error", "livery", "approve_publish_failed", job.actorName,
 			fmt.Sprintf("后台异步上架涂装失败，已退回待审队列：%s（%s）", job.meta.Title, errText),
 			map[string]any{"submission_id": job.subID.String(), "error": errText})
+		service.ScheduleLiveryAuditNotify(pool)
 	}()
 }
 
@@ -4545,7 +5193,9 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 			}
 		}
 
-		for _, fo := range meta.FlagOverrides {
+		metaFlagsSnapshotted := false
+		for i := range meta.FlagOverrides {
+			fo := &meta.FlagOverrides[i]
 			if _, reup := stagedKeySet[fo.SlotKey]; reup {
 				continue
 			}
@@ -4553,15 +5203,58 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 			if !ok {
 				continue
 			}
+			var prevPM, prevFM int16
+			var prevDTName, prevDrvName string
+			if qErr := tx.QueryRow(ctx, `
+				SELECT paint_metallic, finish_matte, COALESCE(display_team_name, ''), COALESCE(driver_name, '')
+				FROM livery_items
+				WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
+			`, packID, era, tid, sType).Scan(&prevPM, &prevFM, &prevDTName, &prevDrvName); qErr == nil {
+				if fo.OldPaintMetallic == nil || fo.OldFinishMatte == nil {
+					oldPMCopy, oldFMCopy := prevPM, prevFM
+					fo.OldPaintMetallic = &oldPMCopy
+					fo.OldFinishMatte = &oldFMCopy
+					metaFlagsSnapshotted = true
+				}
+				if fo.OldDisplayTeamName == nil && fo.DisplayTeamID != "" {
+					dtCopy := prevDTName
+					fo.OldDisplayTeamName = &dtCopy
+					metaFlagsSnapshotted = true
+				}
+				if fo.OldDriverName == nil && fo.DriverID != "" {
+					drvCopy := prevDrvName
+					fo.OldDriverName = &drvCopy
+					metaFlagsSnapshotted = true
+				}
+			}
 			_, _ = tx.Exec(ctx, `
 				UPDATE livery_items
-				SET paint_metallic = $5,
-				    finish_matte   = $6,
-				    item_version   = item_version + 1,
-				    updated_at     = now()
+				SET paint_metallic    = $5,
+				    finish_matte      = $6,
+				    display_team_id   = CASE WHEN $7 <> '' THEN $7 ELSE display_team_id END,
+				    display_team_name = CASE WHEN $7 <> '' THEN $8 ELSE display_team_name END,
+				    driver_id         = CASE WHEN $9 <> '' THEN $9 ELSE driver_id END,
+				    driver_name       = CASE WHEN $9 <> '' THEN $10 ELSE driver_name END,
+				    item_version      = item_version + 1,
+				    updated_at        = now()
 				WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-				  AND (paint_metallic <> $5 OR finish_matte <> $6)
-			`, packID, era, tid, sType, fo.PaintMetallic, fo.FinishMatte)
+				  AND (paint_metallic <> $5 OR finish_matte <> $6
+				       OR ($7 <> '' AND display_team_id <> $7)
+				       OR ($9 <> '' AND driver_id <> $9))
+			`, packID, era, tid, sType, fo.PaintMetallic, fo.FinishMatte, fo.DisplayTeamID, fo.DisplayTeamName, fo.DriverID, fo.DriverName)
+		}
+		if meta.OldDescription == nil && (meta.DescriptionProvided || meta.Description != "") {
+			var prevDesc string
+			if qErr := tx.QueryRow(ctx, `SELECT COALESCE(description, '') FROM livery_packs WHERE id = $1`, packID).Scan(&prevDesc); qErr == nil {
+				descCopy := prevDesc
+				meta.OldDescription = &descCopy
+				metaFlagsSnapshotted = true
+			}
+		}
+		if metaFlagsSnapshotted {
+			if updatedMetaRaw, mErr := json.Marshal(meta); mErr == nil {
+				_, _ = tx.Exec(ctx, `UPDATE livery_submissions SET meta_json = $2 WHERE id = $1`, subID, updatedMetaRaw)
+			}
 		}
 	}
 
@@ -4583,23 +5276,29 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 			INSERT INTO livery_items (
 				id, pack_id, era, team_id, slot_type, car_or_driver_id,
 				paint_metallic, finish_matte, canonical_name, preview_key, blob_key,
-				storage_backend, blob_sha256, blob_size, item_version, author_user_id, sort_order
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+				storage_backend, blob_sha256, blob_size, item_version, author_user_id, sort_order,
+				display_team_id, display_team_name, driver_id, driver_name
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 			ON CONFLICT (pack_id, era, team_id, slot_type) DO UPDATE
-			SET paint_metallic  = EXCLUDED.paint_metallic,
-			    finish_matte    = EXCLUDED.finish_matte,
-			    canonical_name  = EXCLUDED.canonical_name,
-			    preview_key     = EXCLUDED.preview_key,
-			    blob_key        = EXCLUDED.blob_key,
-			    storage_backend = EXCLUDED.storage_backend,
-			    blob_sha256     = EXCLUDED.blob_sha256,
-			    blob_size       = EXCLUDED.blob_size,
-			    item_version    = livery_items.item_version + 1,
-			    author_user_id  = EXCLUDED.author_user_id,
-			    updated_at      = now()
+			SET paint_metallic    = EXCLUDED.paint_metallic,
+			    finish_matte      = EXCLUDED.finish_matte,
+			    canonical_name    = EXCLUDED.canonical_name,
+			    preview_key       = EXCLUDED.preview_key,
+			    blob_key          = EXCLUDED.blob_key,
+			    storage_backend   = EXCLUDED.storage_backend,
+			    blob_sha256       = EXCLUDED.blob_sha256,
+			    blob_size         = EXCLUDED.blob_size,
+			    item_version      = livery_items.item_version + 1,
+			    author_user_id    = EXCLUDED.author_user_id,
+			    display_team_id   = EXCLUDED.display_team_id,
+			    display_team_name = EXCLUDED.display_team_name,
+			    driver_id         = EXCLUDED.driver_id,
+			    driver_name       = EXCLUDED.driver_name,
+			    updated_at        = now()
 		`, p.itemID, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType, p.staged.CarOrDriverID,
 			p.staged.PaintMetallic, p.staged.FinishMatte, p.staged.CanonicalName, p.newPreviewKey, p.newBlobKey,
-			p.newBackend, p.staged.BlobSHA256, p.staged.BlobSize, p.newVersion, submitterID, p.staged.SortOrder); err != nil {
+			p.newBackend, p.staged.BlobSHA256, p.staged.BlobSize, p.newVersion, submitterID, p.staged.SortOrder,
+			p.staged.DisplayTeamID, p.staged.DisplayTeamName, p.staged.DriverID, p.staged.DriverName); err != nil {
 			cleanupNeeded = true
 			return fmt.Errorf("写入涂装槽位失败: %w", err)
 		}
@@ -4713,6 +5412,7 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 		cleanupNeeded = true
 		return fmt.Errorf("提交审核上架事务失败: %w", err)
 	}
+	service.ScheduleLiveryAuditNotify(pool)
 
 	var localCleanupTargets, remoteCleanupTargets []keyBackendPair
 	classifyCleanup := func(pair keyBackendPair) {

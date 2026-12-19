@@ -250,6 +250,7 @@ func TestLiveryV5LocksJpegWithdrawModFeedbackAndUpdateNotesPostgres(t *testing.T
 		"era":       "1",
 		"team_id":   "10",
 		"slot_type": "helmet_1",
+		"driver_id": "george-russell",
 	}, "helmet.jpg", jpg1024)
 	if upHelmet.Code != 200 {
 		t.Fatalf("upload helmet.jpg failed: %d %s", upHelmet.Code, upHelmet.Body.String())
@@ -404,7 +405,7 @@ func TestLiveryV5LocksJpegWithdrawModFeedbackAndUpdateNotesPostgres(t *testing.T
 		t.Fatalf("single-era 2025 GE expected plain title, got %q", draftGEOut.Meta.Title)
 	}
 	if upGE := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+draftGEOut.SubmissionID+"/files", userATok, map[string]string{
-		"era": "0", "team_id": "1", "slot_type": "livery",
+		"era": "0", "team_id": "1", "slot_type": "livery", "display_team_id": "ferrari",
 	}, "ge.png", png1024); upGE.Code != 200 {
 		t.Fatalf("upload 2025 GE slot failed: %d %s", upGE.Code, upGE.Body.String())
 	}
@@ -441,7 +442,7 @@ func TestLiveryV5LocksJpegWithdrawModFeedbackAndUpdateNotesPostgres(t *testing.T
 	}
 	_ = json.Unmarshal(draftAA.Body.Bytes(), &draftAAOut)
 	if upAA := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+draftAAOut.SubmissionID+"/files", userBTok, map[string]string{
-		"era": "1", "team_id": "10", "slot_type": "livery",
+		"era": "1", "team_id": "10", "slot_type": "livery", "display_team_id": "mercedes",
 	}, "aa.png", png1024); upAA.Code != 200 {
 		t.Fatalf("upload 2025 AA slot failed: %d %s", upAA.Code, upAA.Body.String())
 	}

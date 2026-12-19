@@ -127,6 +127,7 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			authed.POST("/liveries/author/feedbacks/:id/handle", controller.MobileLiveryAuthorFeedbackHandle(pool))
 
 			authed.GET("/liveries/mod/submissions", controller.MobileLiveryModQueue(pool))
+			authed.GET("/liveries/mod/submissions/:id", controller.MobileLiveryModSubmissionDetail(pool))
 			authed.POST("/liveries/mod/submissions/:id/claim", controller.MobileLiveryModClaim(pool))
 			authed.POST("/liveries/mod/submissions/:id/unclaim", controller.MobileLiveryModUnclaim(pool))
 			authed.GET("/liveries/mod/submissions/:id/trial-manifest", controller.MobileLiveryModTrialManifest(pool))
@@ -198,9 +199,11 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 
 				paddock.GET("/settings/qq", controller.ApiAdminSettingsQQGet(pool))
 				paddock.PUT("/settings/qq", controller.ApiAdminSettingsQQUpdate(pool))
+				paddock.POST("/settings/qq/refresh-groups", controller.ApiAdminSettingsQQRefreshGroups(pool))
 
 				paddock.GET("/settings/telegram", controller.ApiAdminSettingsTGGet(pool))
 				paddock.PUT("/settings/telegram", controller.ApiAdminSettingsTGUpdate(pool))
+				paddock.POST("/settings/telegram/refresh-chats", controller.ApiAdminSettingsTGRefreshChats(pool))
 				paddock.POST("/settings/telegram/check", controller.ApiAdminSettingsTGCheck(pool))
 				paddock.POST("/settings/telegram/set-webhook", controller.ApiAdminSettingsTGSetWebhook(pool))
 				paddock.POST("/settings/telegram/backfill", controller.ApiAdminSettingsTGBackfill(pool))

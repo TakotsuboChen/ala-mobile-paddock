@@ -423,7 +423,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	}
 	_ = json.Unmarshal(regDraft.Body.Bytes(), &regBody)
 	if upReg := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+regBody.SubmissionID+"/files", user1Tok, map[string]string{
-		"era": "0", "team_id": "5", "slot_type": "livery",
+		"era": "0", "team_id": "5", "slot_type": "livery", "display_team_id": "mclaren",
 	}, "mp4_4.png", png2048); upReg.Code != 200 {
 		t.Fatalf("1988 single-slot upload failed: %d %s", upReg.Code, upReg.Body.String())
 	}
@@ -452,7 +452,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 		t.Fatalf("expected auto-reclassified action_type=merge_pack, got %q", mergeBody.ActionType)
 	}
 	upHelm := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+mergeBody.SubmissionID+"/files", user2Tok, map[string]string{
-		"era": "1", "team_id": "11", "slot_type": "helmet_1",
+		"era": "1", "team_id": "11", "slot_type": "helmet_1", "driver_id": "charles-leclerc",
 	}, "helmet.png", png1024)
 	if upHelm.Code != 200 {
 		t.Fatalf("upload helmet failed: %d %s", upHelm.Code, upHelm.Body.String())
@@ -508,7 +508,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	}
 	_ = json.Unmarshal(badDraft.Body.Bytes(), &badBody)
 	_ = doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+badBody.SubmissionID+"/files", user3Tok, map[string]string{
-		"era": "1", "team_id": "10", "slot_type": "helmet_1",
+		"era": "1", "team_id": "10", "slot_type": "helmet_1", "driver_id": "george-russell",
 	}, "bad.png", png1024)
 	_ = doJSON(t, r, "POST", "/v1/liveries/submissions/"+badBody.SubmissionID+"/submit", user3Tok, map[string]any{})
 	_ = doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+badBody.SubmissionID+"/claim", user2Tok, nil)
@@ -616,7 +616,7 @@ func TestLiveryMarketWorkflowAndModerationPostgres(t *testing.T) {
 	}
 	_ = json.Unmarshal(incEditDraft.Body.Bytes(), &incBody)
 	if upH2 := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+incBody.SubmissionID+"/files", user1Tok, map[string]string{
-		"era": "1", "team_id": "11", "slot_type": "helmet_2",
+		"era": "1", "team_id": "11", "slot_type": "helmet_2", "driver_id": "lewis-hamilton",
 	}, "h2.png", png1024); upH2.Code != 200 {
 		t.Fatalf("upload h2 failed: %d %s", upH2.Code, upH2.Body.String())
 	}
