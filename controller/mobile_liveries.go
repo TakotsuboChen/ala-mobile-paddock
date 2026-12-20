@@ -1206,6 +1206,7 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 		rows, err := tx.Query(ctx, `
 			SELECT i.id, i.era, i.team_id, i.slot_type, i.car_or_driver_id,
 			       i.paint_metallic, i.finish_matte, i.canonical_name,
+			       i.display_team_id, i.display_team_name, i.driver_id, i.driver_name,
 			       i.preview_key, i.blob_key, i.storage_backend, i.blob_sha256, i.blob_size,
 			       i.item_version, COALESCE(u.username, '')
 			FROM livery_items i
@@ -1219,21 +1220,25 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 
 		type rawItemRow struct {
-			iid      uuid.UUID
-			era      int16
-			teamID   int16
-			slotType string
-			carDrvID int16
-			paintM   int16
-			finishM  int16
-			canon    string
-			prevKey  string
-			blobKey  string
-			backend  string
-			sha      string
-			bSize    int
-			itemVer  int64
-			author   string
+			iid             uuid.UUID
+			era             int16
+			teamID          int16
+			slotType        string
+			carDrvID        int16
+			paintM          int16
+			finishM         int16
+			canon           string
+			displayTeamID   string
+			displayTeamName string
+			driverID        string
+			driverName      string
+			prevKey         string
+			blobKey         string
+			backend         string
+			sha             string
+			bSize           int
+			itemVer         int64
+			author          string
 		}
 		var rawItems []rawItemRow
 		var requiredBytes int64
@@ -1241,7 +1246,9 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 			var r rawItemRow
 			if err := rows.Scan(
 				&r.iid, &r.era, &r.teamID, &r.slotType, &r.carDrvID,
-				&r.paintM, &r.finishM, &r.canon, &r.prevKey, &r.blobKey, &r.backend,
+				&r.paintM, &r.finishM, &r.canon,
+				&r.displayTeamID, &r.displayTeamName, &r.driverID, &r.driverName,
+				&r.prevKey, &r.blobKey, &r.backend,
 				&r.sha, &r.bSize, &r.itemVer, &r.author,
 			); err != nil {
 				rows.Close()
@@ -1321,23 +1328,27 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 		`, packID).Scan(&dlCount)
 
 		type downloadItem struct {
-			ID             string `json:"id"`
-			Era            int16  `json:"era"`
-			TeamID         int16  `json:"team_id"`
-			TeamName       string `json:"team_name"`
-			SlotType       string `json:"slot_type"`
-			CarOrDriverID  int16  `json:"car_or_driver_id"`
-			PaintMetallic  int16  `json:"paint_metallic"`
-			FinishMatte    int16  `json:"finish_matte"`
-			CanonicalName  string `json:"canonical_name"`
-			PreviewURL     string `json:"preview_url"`
-			BlobURL        string `json:"blob_url"`
-			CDNURL         string `json:"cdn_url,omitempty"`
-			BlobSHA256     string `json:"blob_sha256"`
-			BlobSize       int    `json:"blob_size"`
-			ItemVersion    int64  `json:"item_version"`
-			AuthorUsername string `json:"author_username"`
-			Reused         bool   `json:"reused,omitempty"`
+			ID              string `json:"id"`
+			Era             int16  `json:"era"`
+			TeamID          int16  `json:"team_id"`
+			TeamName        string `json:"team_name"`
+			DisplayTeamID   string `json:"display_team_id,omitempty"`
+			DisplayTeamName string `json:"display_team_name,omitempty"`
+			DriverID        string `json:"driver_id,omitempty"`
+			DriverName      string `json:"driver_name,omitempty"`
+			SlotType        string `json:"slot_type"`
+			CarOrDriverID   int16  `json:"car_or_driver_id"`
+			PaintMetallic   int16  `json:"paint_metallic"`
+			FinishMatte     int16  `json:"finish_matte"`
+			CanonicalName   string `json:"canonical_name"`
+			PreviewURL      string `json:"preview_url"`
+			BlobURL         string `json:"blob_url"`
+			CDNURL          string `json:"cdn_url,omitempty"`
+			BlobSHA256      string `json:"blob_sha256"`
+			BlobSize        int    `json:"blob_size"`
+			ItemVersion     int64  `json:"item_version"`
+			AuthorUsername  string `json:"author_username"`
+			Reused          bool   `json:"reused,omitempty"`
 		}
 		if err := tx.Commit(ctx); err != nil {
 			common.MobileError(c, http.StatusInternalServerError, "提交下载计数失败")
@@ -1361,13 +1372,17 @@ func MobileLiveryPackDownload(pool *pgxpool.Pool) gin.HandlerFunc {
 				cdnURL = urlResolver.BlobCDNURL(r.blobKey, r.backend, dlNow)
 			}
 			items = append(items, downloadItem{
-				ID:             r.iid.String(),
-				Era:            r.era,
-				TeamID:         r.teamID,
-				TeamName:       teamName,
-				SlotType:       r.slotType,
-				CarOrDriverID:  r.carDrvID,
-				PaintMetallic:  r.paintM,
+				ID:              r.iid.String(),
+				Era:             r.era,
+				TeamID:          r.teamID,
+				TeamName:        teamName,
+				DisplayTeamID:   r.displayTeamID,
+				DisplayTeamName: r.displayTeamName,
+				DriverID:        r.driverID,
+				DriverName:      r.driverName,
+				SlotType:        r.slotType,
+				CarOrDriverID:   r.carDrvID,
+				PaintMetallic:   r.paintM,
 				FinishMatte:    r.finishM,
 				CanonicalName:  r.canon,
 				PreviewURL:     urlResolver.PreviewURL(r.prevKey, r.backend),
@@ -3469,6 +3484,10 @@ func MobileLiverySubmissionPreviewGet(pool *pgxpool.Pool, garage *service.Garage
 		if status == "approved" && targetPackID != nil {
 			for _, s := range items {
 				if s.SlotKey == slotKey {
+					if s.ApprovedPreviewKey != "" {
+						service.StreamLiveryObject(c, ctx, pool, garage, s.ApprovedPreviewKey, s.ApprovedStorageBackend, "image/jpeg", "public, max-age=86400, immutable", false)
+						return
+					}
 					var pubPrevKey, pubBackend string
 					if qErr := pool.QueryRow(ctx, `
 						SELECT preview_key, storage_backend FROM livery_items
@@ -3627,6 +3646,8 @@ func buildModMergedSlots(
 	staged []model.StagedSubmissionItem,
 	liveItems []livePackItemSnapshot,
 	showAllFlagOverrides bool,
+	isApprovedHistory bool,
+	isCreatePack bool,
 ) ([]gin.H, []gin.H) {
 	liveByKey := make(map[string]livePackItemSnapshot, len(liveItems))
 	for _, li := range liveItems {
@@ -3642,6 +3663,10 @@ func buildModMergedSlots(
 			delSet[k] = struct{}{}
 		}
 	}
+	delSnapByKey := make(map[string]model.DeletedSlotSnapshot, len(meta.DeletedSlotSnapshots))
+	for _, ds := range meta.DeletedSlotSnapshots {
+		delSnapByKey[ds.SlotKey] = ds
+	}
 	flagMap := make(map[string]model.SlotFlagOverride, len(meta.FlagOverrides))
 	for _, fo := range meta.FlagOverrides {
 		flagMap[fo.SlotKey] = fo
@@ -3650,6 +3675,7 @@ func buildModMergedSlots(
 	changedSlots := make([]gin.H, 0, len(staged)+len(meta.FlagOverrides))
 	keptSlots := make([]gin.H, 0, len(liveItems))
 	deletedSlots := make([]gin.H, 0, len(delSet))
+	emittedDelKeys := make(map[string]struct{}, len(delSet))
 
 	for _, s := range staged {
 		teamName := ""
@@ -3657,37 +3683,80 @@ func buildModMergedSlots(
 			teamName = t.TeamName
 		}
 		changeStatus := "added"
+		previewURL := buildSubmissionPreviewURL(subID, s.SlotKey, s.BlobSHA256, s.PreviewKey)
 		oldPrevURL := ""
 		var oldPaintM, oldFinishM int16
-		if liveOld, existed := liveByKey[s.SlotKey]; existed {
+		oldDTName := s.DisplayTeamName
+		oldDrvName := s.DriverName
+		teamMetaChanged := false
+		driverMetaChanged := false
+		if isApprovedHistory {
+			if s.ApprovedPreviewKey != "" {
+				previewURL = urlResolver.PreviewURL(s.ApprovedPreviewKey, s.ApprovedStorageBackend)
+			}
+			// Never compare an approved submission against the post-merge live image itself.
+			if isCreatePack {
+				changeStatus = "added"
+			} else if s.ChangeStatus == "replaced" || s.ChangeStatus == "added" {
+				changeStatus = s.ChangeStatus
+				if s.OldPaintMetallic != nil {
+					oldPaintM = *s.OldPaintMetallic
+				}
+				if s.OldFinishMatte != nil {
+					oldFinishM = *s.OldFinishMatte
+				}
+				if s.ChangeStatus == "replaced" && s.OldPreviewKey != "" {
+					oldPrevURL = urlResolver.PreviewURL(s.OldPreviewKey, s.OldStorageBackend)
+				}
+				if s.OldDisplayTeamName != nil {
+					oldDTName = *s.OldDisplayTeamName
+					teamMetaChanged = oldDTName != s.DisplayTeamName
+				}
+				if s.OldDriverName != nil {
+					oldDrvName = *s.OldDriverName
+					driverMetaChanged = oldDrvName != s.DriverName
+				}
+			} else if liveOld, existed := liveByKey[s.SlotKey]; existed && liveOld.BlobSHA256 == s.BlobSHA256 && liveOld.ItemVersion > 1 {
+				// Fallback for legacy approved history rows without snapshotted change_status.
+				changeStatus = "replaced"
+			}
+		} else if liveOld, existed := liveByKey[s.SlotKey]; existed {
 			changeStatus = "replaced"
 			oldPrevURL = urlResolver.PreviewURL(liveOld.PreviewKey, liveOld.StorageBackend)
 			oldPaintM = liveOld.PaintMetallic
 			oldFinishM = liveOld.FinishMatte
+			oldDTName = liveOld.DisplayTeamName
+			teamMetaChanged = oldDTName != s.DisplayTeamName
+			oldDrvName = liveOld.DriverName
+			driverMetaChanged = oldDrvName != s.DriverName
 		}
 		changedSlots = append(changedSlots, gin.H{
-			"slot_key":           s.SlotKey,
-			"era":                s.Era,
-			"era_name":           constant.EraShortName(s.Era),
-			"team_id":            s.TeamID,
-			"team_name":          teamName,
-			"display_team_id":    s.DisplayTeamID,
-			"display_team_name":  s.DisplayTeamName,
-			"driver_id":          s.DriverID,
-			"driver_name":        s.DriverName,
-			"slot_type":          s.SlotType,
-			"slot_label":         constant.SlotDisplayLabel(s.SlotType, s.DriverName),
-			"car_or_driver":      s.CarOrDriverID,
-			"paint_metallic":     s.PaintMetallic,
-			"finish_matte":       s.FinishMatte,
-			"width":              s.Width,
-			"height":             s.Height,
-			"change_status":      changeStatus,
-			"author_username":    submitterName,
-			"preview_url":        buildSubmissionPreviewURL(subID, s.SlotKey, s.BlobSHA256, s.PreviewKey),
-			"old_preview_url":    oldPrevURL,
-			"old_paint_metallic": oldPaintM,
-			"old_finish_matte":   oldFinishM,
+			"slot_key":              s.SlotKey,
+			"era":                   s.Era,
+			"era_name":              constant.EraShortName(s.Era),
+			"team_id":               s.TeamID,
+			"team_name":             teamName,
+			"display_team_id":       s.DisplayTeamID,
+			"display_team_name":     s.DisplayTeamName,
+			"old_display_team_name": oldDTName,
+			"display_team_changed":  teamMetaChanged,
+			"driver_id":             s.DriverID,
+			"driver_name":           s.DriverName,
+			"old_driver_name":       oldDrvName,
+			"driver_changed":        driverMetaChanged,
+			"slot_type":             s.SlotType,
+			"slot_label":            constant.SlotDisplayLabel(s.SlotType, s.DriverName),
+			"car_or_driver":         s.CarOrDriverID,
+			"paint_metallic":        s.PaintMetallic,
+			"finish_matte":          s.FinishMatte,
+			"width":                 s.Width,
+			"height":                s.Height,
+			"change_status":         changeStatus,
+			"author_username":       submitterName,
+			"preview_url":           previewURL,
+			"old_preview_url":       oldPrevURL,
+			"old_paint_metallic":    oldPaintM,
+			"old_finish_matte":      oldFinishM,
 		})
 	}
 
@@ -3701,6 +3770,11 @@ func buildModMergedSlots(
 		}
 		livePrevURL := urlResolver.PreviewURL(li.PreviewKey, li.StorageBackend)
 		if _, deleted := delSet[li.SlotKey]; deleted {
+			emittedDelKeys[li.SlotKey] = struct{}{}
+			delURL := livePrevURL
+			if isApprovedHistory {
+				delURL = ""
+			}
 			deletedSlots = append(deletedSlots, gin.H{
 				"slot_key":          li.SlotKey,
 				"era":               li.Era,
@@ -3714,7 +3788,7 @@ func buildModMergedSlots(
 				"slot_type":         li.SlotType,
 				"slot_label":        constant.SlotDisplayLabel(li.SlotType, li.DriverName),
 				"author_username":   li.AuthorUsername,
-				"preview_url":       livePrevURL,
+				"preview_url":       delURL,
 				"paint_metallic":    li.PaintMetallic,
 				"finish_matte":      li.FinishMatte,
 			})
@@ -3802,6 +3876,52 @@ func buildModMergedSlots(
 			changedSlots = append(changedSlots, entry)
 		} else {
 			keptSlots = append(keptSlots, entry)
+		}
+	}
+
+	if isApprovedHistory {
+		for _, k := range meta.DeletedSlotKeys {
+			if _, reup := stagedByKey[k]; reup {
+				continue
+			}
+			if _, emitted := emittedDelKeys[k]; emitted {
+				continue
+			}
+			era, tid, sType, ok := constant.ParseSlotCompositeKey(k)
+			if !ok {
+				continue
+			}
+			teamName := ""
+			if t, found := constant.LookupLiveryTeam(tid); found {
+				teamName = t.TeamName
+			}
+			var pm, fm int16
+			var dtid, dtname, drvid, drvname, delPrevURL string
+			if snap, hasSnap := delSnapByKey[k]; hasSnap {
+				pm, fm = snap.PaintMetallic, snap.FinishMatte
+				dtid, dtname = snap.DisplayTeamID, snap.DisplayTeamName
+				drvid, drvname = snap.DriverID, snap.DriverName
+				if snap.PreviewKey != "" {
+					delPrevURL = urlResolver.PreviewURL(snap.PreviewKey, snap.StorageBackend)
+				}
+			}
+			deletedSlots = append(deletedSlots, gin.H{
+				"slot_key":          k,
+				"era":               era,
+				"era_name":          constant.EraShortName(era),
+				"team_id":           tid,
+				"team_name":         teamName,
+				"display_team_id":   dtid,
+				"display_team_name": dtname,
+				"driver_id":         drvid,
+				"driver_name":       drvname,
+				"slot_type":         sType,
+				"slot_label":        constant.SlotDisplayLabel(sType, drvname),
+				"author_username":   "",
+				"preview_url":       delPrevURL,
+				"paint_metallic":    pm,
+				"finish_matte":      fm,
+			})
 		}
 	}
 
@@ -3931,7 +4051,9 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		out := make([]gin.H, 0, len(qRows))
 		for _, r := range qRows {
 			var liveItems []livePackItemSnapshot
-			if r.targetPackID != nil && (!isHistory || r.status != "approved") {
+			isApprovedHist := isHistory && r.status == "approved"
+			needLiveItems := r.targetPackID != nil && (!isApprovedHist || (r.actionType != "create_pack" && len(r.staged) > 0) || len(r.meta.FlagOverrides) > 0)
+			if needLiveItems {
 				if cached, ok := liveByPack[*r.targetPackID]; ok {
 					liveItems = cached
 				} else {
@@ -3942,7 +4064,7 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 					}
 				}
 			}
-			slots, deletedSlots := buildModMergedSlots(urlResolver, r.id, r.subName, r.meta, r.staged, liveItems, false)
+			slots, deletedSlots := buildModMergedSlots(urlResolver, r.id, r.subName, r.meta, r.staged, liveItems, false, isApprovedHist, r.actionType == "create_pack")
 			effectiveIsOrig := r.meta.IsOriginal
 			if r.packIsOrig != nil {
 				effectiveIsOrig = *r.packIsOrig
@@ -4080,13 +4202,15 @@ func MobileLiveryModSubmissionDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 		isHistory := status == "approved" || status == "rejected_editable" || status == "deleted_violation" || status == "mod_removed"
 
 		var liveItems []livePackItemSnapshot
-		if targetPackID != nil && (!isHistory || status != "approved" || len(meta.FlagOverrides) > 0) {
+		isApprovedHist := isHistory && status == "approved"
+		needLiveItems := targetPackID != nil && (!isApprovedHist || (actionType != "create_pack" && len(staged) > 0) || len(meta.FlagOverrides) > 0)
+		if needLiveItems {
 			if loaded, lErr := loadLivePackItems(ctx, pool, *targetPackID); lErr == nil {
 				liveItems = loaded
 			}
 		}
 		urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
-		slots, deletedSlots := buildModMergedSlots(urlResolver, subID, subName, meta, staged, liveItems, isHistory && status == "approved")
+		slots, deletedSlots := buildModMergedSlots(urlResolver, subID, subName, meta, staged, liveItems, isApprovedHist, isApprovedHist, actionType == "create_pack")
 		effectiveIsOrig := meta.IsOriginal
 		if packIsOrig != nil {
 			effectiveIsOrig = *packIsOrig
@@ -5120,6 +5244,7 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 	var existingCoverKey string
 	var coverKeyForWarm string
 	var oldKeysToDelete []keyBackendPair
+	removedPrevKeys := make(map[string]struct{})
 	stagedKeySet := make(map[string]struct{}, len(promoted))
 	for _, p := range promoted {
 		stagedKeySet[p.staged.SlotKey] = struct{}{}
@@ -5170,6 +5295,8 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 			return errors.New("无权更新他人原创虚构涂装")
 		}
 
+		metaFlagsSnapshotted := false
+		var deletedSnaps []model.DeletedSlotSnapshot
 		for _, delKey := range meta.DeletedSlotKeys {
 			if _, reup := stagedKeySet[delKey]; reup {
 				continue
@@ -5179,21 +5306,47 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 				continue
 			}
 			var delPrev, delBlob, delBackend string
+			var delPM, delFM int16
+			var delDTID, delDTName, delDrvID, delDrvName string
 			if qErr := tx.QueryRow(ctx, `
 				DELETE FROM livery_items
 				WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-				RETURNING preview_key, blob_key, storage_backend
-			`, packID, era, tid, sType).Scan(&delPrev, &delBlob, &delBackend); qErr == nil {
+				RETURNING preview_key, blob_key, storage_backend, paint_metallic, finish_matte,
+				          COALESCE(display_team_id, ''), COALESCE(display_team_name, ''),
+				          COALESCE(driver_id, ''), COALESCE(driver_name, '')
+			`, packID, era, tid, sType).Scan(
+				&delPrev, &delBlob, &delBackend, &delPM, &delFM,
+				&delDTID, &delDTName, &delDrvID, &delDrvName,
+			); qErr == nil {
+				deletedSnaps = append(deletedSnaps, model.DeletedSlotSnapshot{
+					SlotKey:         delKey,
+					Era:             era,
+					TeamID:          tid,
+					SlotType:        sType,
+					PaintMetallic:   delPM,
+					FinishMatte:     delFM,
+					DisplayTeamID:   delDTID,
+					DisplayTeamName: delDTName,
+					DriverID:        delDrvID,
+					DriverName:      delDrvName,
+					PreviewKey:      delPrev,
+					StorageBackend:  delBackend,
+				})
+				// Retain removed 256x256 preview thumbnails so approval history keeps long-press compare;
+				// track them separately so cover fallback still triggers when the cover slot is deleted.
 				if delPrev != "" {
-					oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: delPrev, backend: delBackend})
+					removedPrevKeys[delPrev] = struct{}{}
 				}
 				if delBlob != "" {
 					oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: delBlob, backend: delBackend})
 				}
 			}
 		}
+		if len(deletedSnaps) > 0 {
+			meta.DeletedSlotSnapshots = deletedSnaps
+			metaFlagsSnapshotted = true
+		}
 
-		metaFlagsSnapshotted := false
 		for i := range meta.FlagOverrides {
 			fo := &meta.FlagOverrides[i]
 			if _, reup := stagedKeySet[fo.SlotKey]; reup {
@@ -5258,18 +5411,58 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 		}
 	}
 
+	stagedIdxByKey := make(map[string]int, len(staged))
+	for i := range staged {
+		stagedIdxByKey[staged[i].SlotKey] = i
+	}
+	stagedSnapshotted := false
+
 	for _, p := range promoted {
 		var oldPrev, oldBlob, oldBackend string
+		var oldPM, oldFM int16
+		var oldDTName, oldDrvName string
+		existedBefore := false
 		if qErr := tx.QueryRow(ctx, `
-			SELECT preview_key, blob_key, storage_backend FROM livery_items
+			SELECT preview_key, blob_key, storage_backend, paint_metallic, finish_matte,
+			       COALESCE(display_team_name, ''), COALESCE(driver_name, '')
+			FROM livery_items
 			WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
-		`, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType).Scan(&oldPrev, &oldBlob, &oldBackend); qErr == nil {
+		`, packID, p.staged.Era, p.staged.TeamID, p.staged.SlotType).Scan(
+			&oldPrev, &oldBlob, &oldBackend, &oldPM, &oldFM, &oldDTName, &oldDrvName,
+		); qErr == nil {
+			existedBefore = true
+			// Retain old 256x256 preview thumbnails so approval history keeps long-press compare;
+			// only delete the bulky replaced .aliv blob.
 			if oldPrev != "" && oldPrev != p.newPreviewKey {
-				oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: oldPrev, backend: oldBackend})
+				removedPrevKeys[oldPrev] = struct{}{}
 			}
 			if oldBlob != "" && oldBlob != p.newBlobKey {
 				oldKeysToDelete = append(oldKeysToDelete, keyBackendPair{key: oldBlob, backend: oldBackend})
 			}
+		}
+		if idx, ok := stagedIdxByKey[p.staged.SlotKey]; ok {
+			staged[idx].ApprovedPreviewKey = p.newPreviewKey
+			staged[idx].ApprovedStorageBackend = p.newBackend
+			if targetPackID != nil && actionType != "create_pack" && existedBefore {
+				staged[idx].ChangeStatus = "replaced"
+				staged[idx].OldPreviewKey = oldPrev
+				staged[idx].OldStorageBackend = oldBackend
+				pmCopy, fmCopy := oldPM, oldFM
+				staged[idx].OldPaintMetallic = &pmCopy
+				staged[idx].OldFinishMatte = &fmCopy
+				dtCopy, drvCopy := oldDTName, oldDrvName
+				staged[idx].OldDisplayTeamName = &dtCopy
+				staged[idx].OldDriverName = &drvCopy
+			} else {
+				staged[idx].ChangeStatus = "added"
+				staged[idx].OldPreviewKey = ""
+				staged[idx].OldStorageBackend = ""
+				staged[idx].OldPaintMetallic = nil
+				staged[idx].OldFinishMatte = nil
+				staged[idx].OldDisplayTeamName = nil
+				staged[idx].OldDriverName = nil
+			}
+			stagedSnapshotted = true
 		}
 
 		if _, err := tx.Exec(ctx, `
@@ -5314,11 +5507,8 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 
 		coverMissingOrDeleted := existingCoverKey == ""
 		if !coverMissingOrDeleted {
-			for _, ok := range oldKeysToDelete {
-				if ok.key == existingCoverKey {
-					coverMissingOrDeleted = true
-					break
-				}
+			if _, removed := removedPrevKeys[existingCoverKey]; removed {
+				coverMissingOrDeleted = true
 			}
 		}
 		var fallbackPrev, fallbackBackend string
@@ -5372,6 +5562,12 @@ func executeAsyncPublishAttempt(ctx context.Context, pool *pgxpool.Pool, garage 
 	if err := model.RebuildPackSearchTextTx(ctx, tx, packID); err != nil {
 		cleanupNeeded = true
 		return fmt.Errorf("更新检索引擎文本失败: %w", err)
+	}
+
+	if stagedSnapshotted {
+		if updatedItemsRaw, iErr := json.Marshal(staged); iErr == nil {
+			_, _ = tx.Exec(ctx, `UPDATE livery_submissions SET items_json = $2 WHERE id = $1`, subID, updatedItemsRaw)
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `

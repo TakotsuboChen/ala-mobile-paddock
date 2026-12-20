@@ -16,7 +16,7 @@ const welcomeDocsURL = "https://paddock.takotsubo.cloud/docs"
 
 func formatWelcomeMessage(withAt bool, remaining int) string {
 	body := fmt.Sprintf(
-		"欢迎加入 CAMDA 交流群，请查看我们的官方文档中心：\n%s\n获取最新安装、使用教程，先认真阅读文档再进行操作\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未回复将会被踢出群聊，当前剩余次数：%d",
+		"欢迎加入 CAMDA 交流群，请查看我们的官方文档中心，获取最新安装、使用教程，先认真阅读文档再进行操作，复制链接到浏览器打开：\n%s\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未发送将会被踢出群聊，当前剩余次数：%d",
 		welcomeDocsURL, remaining,
 	)
 	if withAt {
@@ -106,6 +106,7 @@ func HandleNewMemberLeave(ctx context.Context, pool *pgxpool.Pool, platform BotP
 // NewMemberMessageOutcome describes the action taken on an inbound message from a tracked new member.
 type NewMemberMessageOutcome struct {
 	Handled    bool
+	Acked      bool
 	Reply      *BotResponse
 	ShouldKick bool
 }
@@ -134,6 +135,8 @@ func HandleNewMemberMessage(ctx context.Context, pool *pgxpool.Pool, platform Bo
 		`, string(platform), chatID, memberID)
 		return NewMemberMessageOutcome{
 			Handled: true,
+			Acked:   true,
+			Reply:   plainResp("新人提醒已消除。"),
 		}
 	}
 

@@ -34,12 +34,12 @@ func TestFormatLiveryAuditDigest(t *testing.T) {
 }
 
 func TestFormatWelcomeMessage(t *testing.T) {
-	wantQQAt := "<qqbot-at-user id=\"OID123\" />\n欢迎加入 CAMDA 交流群，请查看我们的官方文档中心：\nhttps://paddock.takotsubo.cloud/docs\n获取最新安装、使用教程，先认真阅读文档再进行操作\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未回复将会被踢出群聊，当前剩余次数：2"
+	wantQQAt := "<qqbot-at-user id=\"OID123\" />\n欢迎加入 CAMDA 交流群，请查看我们的官方文档中心，获取最新安装、使用教程，先认真阅读文档再进行操作，复制链接到浏览器打开：\nhttps://paddock.takotsubo.cloud/docs\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未发送将会被踢出群聊，当前剩余次数：2"
 	atResp := buildWelcomeResponse(PlatformQQ, "OID123", "", "", true, 2)
 	if atResp.Text != wantQQAt {
 		t.Fatalf("unexpected QQ @ welcome:\ngot:  %q\nwant: %q", atResp.Text, wantQQAt)
 	}
-	wantNonAt := "欢迎加入 CAMDA 交流群，请查看我们的官方文档中心：\nhttps://paddock.takotsubo.cloud/docs\n获取最新安装、使用教程，先认真阅读文档再进行操作\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未回复将会被踢出群聊，当前剩余次数：1"
+	wantNonAt := "欢迎加入 CAMDA 交流群，请查看我们的官方文档中心，获取最新安装、使用教程，先认真阅读文档再进行操作，复制链接到浏览器打开：\nhttps://paddock.takotsubo.cloud/docs\n\n如已知晓请直接发送“我知道了”4 个字消除此 @ 消息提醒（无需 @ 机器人或回复此消息），累计 3 次未发送将会被踢出群聊，当前剩余次数：1"
 	nonAt := buildWelcomeResponse(PlatformQQ, "OID123", "", "", false, 1)
 	if nonAt.Text != wantNonAt {
 		t.Fatalf("unexpected QQ follow-up welcome:\ngot:  %q\nwant: %q", nonAt.Text, wantNonAt)

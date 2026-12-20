@@ -239,10 +239,10 @@ func handleQQGroupAsync(pool *pgxpool.Pool, groupOpenID, memberOpenID, authorNam
 				return
 			}
 			if outcome.Reply != nil && strings.TrimSpace(outcome.Reply.Text) != "" {
-				// 2nd/3rd reminder: non-@ reply referencing the user's message.
-				replyRef := refID
-				if replyRef == "" {
-					replyRef = msgID
+				// Ack replies must directly quote the user's "我知道了" message; reminders quote refID when present.
+				replyRef := msgID
+				if !outcome.Acked && refID != "" {
+					replyRef = refID
 				}
 				EnqueueQQReply("group", groupOpenID, msgID, replyRef, outcome.Reply.Text)
 			}

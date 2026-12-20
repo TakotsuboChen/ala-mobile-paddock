@@ -30,26 +30,43 @@ type SlotFlagOverride struct {
 	OldDriverName      *string `json:"old_driver_name,omitempty"`
 }
 
+// DeletedSlotSnapshot records metadata and preview key of a slot removed during merge approval for accurate history display.
+type DeletedSlotSnapshot struct {
+	SlotKey         string `json:"slot_key"`
+	Era             int16  `json:"era"`
+	TeamID          int16  `json:"team_id"`
+	SlotType        string `json:"slot_type"`
+	PaintMetallic   int16  `json:"paint_metallic"`
+	FinishMatte     int16  `json:"finish_matte"`
+	DisplayTeamID   string `json:"display_team_id,omitempty"`
+	DisplayTeamName string `json:"display_team_name,omitempty"`
+	DriverID        string `json:"driver_id,omitempty"`
+	DriverName      string `json:"driver_name,omitempty"`
+	PreviewKey      string `json:"preview_key,omitempty"`
+	StorageBackend  string `json:"storage_backend,omitempty"`
+}
+
 // SubmissionMeta holds canonical/custom classification of a livery submission.
 type SubmissionMeta struct {
-	Category             string             `json:"category"`              // real_regular | real_special | fictional
-	PackKind             string             `json:"pack_kind"`             // pack | single
-	Era                  *int16             `json:"era,omitempty"`         // 0=GE 1=AA; nil only when cross-era fictional pack
-	SeasonYear           *int16             `json:"season_year,omitempty"` // 1950..2099 for real_*
-	GPID                 *int               `json:"gp_id,omitempty"`       // real_special required
-	GPName               string             `json:"gp_name,omitempty"`
-	GPSlug               string             `json:"gp_slug,omitempty"`
-	Title                string             `json:"title"`
-	Description          string             `json:"description,omitempty"`
-	OldDescription       *string            `json:"old_description,omitempty"`
-	DescriptionProvided  bool               `json:"description_provided,omitempty"`
-	ReviewNote           string             `json:"review_note,omitempty"`
-	RequireUpdateNote    bool               `json:"require_update_note,omitempty"`
-	IsOriginal           bool               `json:"is_original,omitempty"`
-	SkipProofRequirement bool               `json:"skip_proof_requirement,omitempty"`
-	DeletedSlotKeys      []string           `json:"deleted_slot_keys,omitempty"`
-	FlagOverrides        []SlotFlagOverride `json:"slot_flag_overrides,omitempty"`
-	DisplayTeams         map[string]string  `json:"display_teams,omitempty"` // modelTeamId str -> displayConstructorId
+	Category             string                `json:"category"`              // real_regular | real_special | fictional
+	PackKind             string                `json:"pack_kind"`             // pack | single
+	Era                  *int16                `json:"era,omitempty"`         // 0=GE 1=AA; nil only when cross-era fictional pack
+	SeasonYear           *int16                `json:"season_year,omitempty"` // 1950..2099 for real_*
+	GPID                 *int                  `json:"gp_id,omitempty"`       // real_special required
+	GPName               string                `json:"gp_name,omitempty"`
+	GPSlug               string                `json:"gp_slug,omitempty"`
+	Title                string                `json:"title"`
+	Description          string                `json:"description,omitempty"`
+	OldDescription       *string               `json:"old_description,omitempty"`
+	DescriptionProvided  bool                  `json:"description_provided,omitempty"`
+	ReviewNote           string                `json:"review_note,omitempty"`
+	RequireUpdateNote    bool                  `json:"require_update_note,omitempty"`
+	IsOriginal           bool                  `json:"is_original,omitempty"`
+	SkipProofRequirement bool                  `json:"skip_proof_requirement,omitempty"`
+	DeletedSlotKeys      []string              `json:"deleted_slot_keys,omitempty"`
+	DeletedSlotSnapshots []DeletedSlotSnapshot `json:"deleted_slot_snapshots,omitempty"`
+	FlagOverrides        []SlotFlagOverride    `json:"slot_flag_overrides,omitempty"`
+	DisplayTeams         map[string]string     `json:"display_teams,omitempty"` // modelTeamId str -> displayConstructorId
 }
 
 // ProofImageItem represents one author-uploaded project screenshot stored on a livery submission.
@@ -92,10 +109,19 @@ type StagedSubmissionItem struct {
 	BlobSHA256     string `json:"blob_sha256"`
 	BlobSize       int    `json:"blob_size"`
 	SortOrder       int    `json:"sort_order"`
-	DisplayTeamID   string `json:"display_team_id,omitempty"`
-	DisplayTeamName string `json:"display_team_name,omitempty"`
-	DriverID        string `json:"driver_id,omitempty"`
-	DriverName      string `json:"driver_name,omitempty"`
+	DisplayTeamID          string  `json:"display_team_id,omitempty"`
+	DisplayTeamName        string  `json:"display_team_name,omitempty"`
+	DriverID               string  `json:"driver_id,omitempty"`
+	DriverName             string  `json:"driver_name,omitempty"`
+	ChangeStatus           string  `json:"change_status,omitempty"`             // Snapshotted on approval: added | replaced
+	ApprovedPreviewKey     string  `json:"approved_preview_key,omitempty"`      // Published preview key pinned for history view
+	ApprovedStorageBackend string  `json:"approved_storage_backend,omitempty"`  // Backend for ApprovedPreviewKey
+	OldPreviewKey          string  `json:"old_preview_key,omitempty"`           // Previous live preview key preserved for history compare
+	OldStorageBackend      string  `json:"old_storage_backend,omitempty"`       // Backend for OldPreviewKey
+	OldPaintMetallic       *int16  `json:"old_paint_metallic,omitempty"`        // Snapshotted on approval when replaced
+	OldFinishMatte         *int16  `json:"old_finish_matte,omitempty"`          // Snapshotted on approval when replaced
+	OldDisplayTeamName     *string `json:"old_display_team_name,omitempty"`     // Snapshotted on approval when replaced
+	OldDriverName          *string `json:"old_driver_name,omitempty"`           // Snapshotted on approval when replaced
 }
 
 // SanitizeLiveryTitle trims whitespace, strips control characters and normalizes internal spacing.
