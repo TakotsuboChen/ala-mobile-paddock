@@ -235,11 +235,26 @@
 }
 
 .docs-prose img {
+  display: block;
   max-width: 100%;
+  max-height: 50vh;
+  max-height: 50svh;
+  width: auto;
   height: auto;
+  object-fit: contain;
   border-radius: 0.625rem;
   border: 1px solid var(--border);
   margin: 1rem 0;
+  cursor: zoom-in;
+  transition: opacity 150ms ease, box-shadow 150ms ease;
+}
+
+.docs-prose img:hover {
+  opacity: 0.94;
+}
+
+.docs-prose .ProseMirror img.ProseMirror-selectednode {
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--primary) 65%, transparent);
 }
 
 /* KaTeX blocks & inline formulas */

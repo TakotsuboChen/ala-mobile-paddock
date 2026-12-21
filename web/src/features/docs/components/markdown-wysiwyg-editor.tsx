@@ -69,6 +69,7 @@ import {
   uploadDocAsset,
 } from '../api'
 import { CodeBlockNodeView } from './code-block-node-view'
+import { DocImageLightbox, type DocLightboxImage } from './doc-image-lightbox'
 import {
   type EditorOutlineItem,
   EditorOutlineSidebar,
@@ -170,6 +171,7 @@ export function MarkdownWysiwygEditor({
   })
   const [templateConfirmOpen, setTemplateConfirmOpen] = useState(false)
   const [stickyTopOffset, setStickyTopOffset] = useState(48)
+  const [lightboxImage, setLightboxImage] = useState<DocLightboxImage | null>(null)
 
   const lastEmittedRef = useRef<string>(value)
   const valueRef = useRef<string>(value)
@@ -419,6 +421,30 @@ export function MarkdownWysiwygEditor({
           return true
         }
         return false
+      },
+      handleDOMEvents: {
+        click(_view, event) {
+          if (
+            event.button !== 0 ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey
+          ) {
+            return false
+          }
+          const target = event.target
+          if (target instanceof HTMLImageElement) {
+            const src = target.getAttribute('src') || target.currentSrc
+            if (src) {
+              setLightboxImage({
+                src,
+                alt: target.getAttribute('alt') || undefined,
+              })
+            }
+          }
+          return false
+        },
       },
       handlePaste(_view, event) {
         const files = Array.from(event.clipboardData?.files ?? [])
@@ -1515,6 +1541,11 @@ export function MarkdownWysiwygEditor({
         confirmText='确认覆盖'
         destructive
         handleConfirm={applyStarterTemplate}
+      />
+
+      <DocImageLightbox
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
       />
     </div>
   )
