@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,22 +23,28 @@ import (
 )
 
 const (
-	warmupMaxWorkers        = 6
-	warmupPublishWorkers    = 10
-	warmupPublishSeedSem    = 8
-	warmupRequestBodyLimit  = 16 * 1024 * 1024
-	warmupVIPCacheTTL       = 10 * time.Minute
-	warmupKeepAliveInterval = 2 * time.Hour
-	warmupCanaryInterval    = 15 * time.Minute
-	warmupCoreFullInterval  = 6 * time.Hour
-	warmupCoreVIPCount      = 6
-	warmupCanaryPerKind     = 2
-	warmupCanarySlowTTFB    = 600 * time.Millisecond
-	warmupFastMissThreshold = 450 * time.Millisecond
-	warmupRescueCooldown    = 30 * time.Minute
-	warmupCoreFullMaxBytes  = int64(2) * 1024 * 1024 * 1024
-	warmupBlobKeepWarmMax   = 0 // 0 = no hard cap; large libraries rotate cleanly via byte-budget cursor
-	warmupBootDelay         = 8 * time.Second
+	warmupMaxWorkers            = 6
+	warmupPublishWorkers        = 10
+	warmupPublishSeedSem        = 8
+	warmupRequestBodyLimit      = 16 * 1024 * 1024
+	warmupVIPCacheTTL           = 10 * time.Minute
+	warmupKeepAliveInterval     = 2 * time.Hour
+	warmupCanaryInterval        = 15 * time.Minute
+	warmupCoreFullInterval      = 6 * time.Hour
+	warmupFullBatchInterval     = 1 * time.Hour
+	warmupFullBatchDivisor      = 4
+	warmupCoreVIPCount          = 6
+	warmupCanaryPerKind         = 2
+	warmupCanaryAllVIPPerKind   = 1
+	warmupCanarySlowTTFB        = 1200 * time.Millisecond
+	warmupCanarySlowMinHits     = 2
+	warmupFastMissThreshold     = 450 * time.Millisecond
+	warmupRescueCooldown        = 30 * time.Minute
+	warmupRescueStrikeThreshold = 5
+	warmupCoreFullMaxBytes      = int64(2) * 1024 * 1024 * 1024
+	warmupAllFullMaxBytes       = int64(8) * 1024 * 1024 * 1024
+	warmupBlobKeepWarmMax       = 0 // 0 = no hard cap; large libraries rotate cleanly via byte-budget cursor
+	warmupBootDelay             = 8 * time.Second
 )
 
 var (
@@ -765,6 +772,56 @@ func DiscoverCoreAndEdgeVIPs(ctx context.Context, cdnHost string, maxCore int) (
 	return core, edge, nil
 }
 
+// DiscoverAllMainlandVIPs returns every discovered mainland unicast VIP (excluding 43.174.* overseas Anycast),
+// ordered with the orthogonal core L2 anchors first followed by all remaining edge VIPs.
+func DiscoverAllMainlandVIPs(ctx context.Context, cdnHost string) ([]string, error) {
+	core, edge, err := DiscoverCoreAndEdgeVIPs(ctx, cdnHost, warmupCoreVIPCount)
+	if err != nil {
+		return nil, err
+	}
+	all := make([]string, 0, len(core)+len(edge))
+	seen := make(map[string]struct{}, len(core)+len(edge))
+	for _, v := range core {
+		if _, dup := seen[v]; !dup {
+			seen[v] = struct{}{}
+			all = append(all, v)
+		}
+	}
+	for _, v := range edge {
+		if _, dup := seen[v]; !dup {
+			seen[v] = struct{}{}
+			all = append(all, v)
+		}
+	}
+	return all, nil
+}
+
+// selectVIPBatch deterministically partitions a sorted mainland VIP slice into totalBatches contiguous
+// non-empty slices so every mainland edge VIP receives a full-library L1 refresh over totalBatches cycles.
+func selectVIPBatch(vips []string, batchIdx, totalBatches int) []string {
+	if len(vips) == 0 {
+		return nil
+	}
+	sorted := append([]string(nil), vips...)
+	slices.Sort(sorted)
+	if totalBatches <= 1 || len(sorted) <= 1 {
+		return sorted
+	}
+	if totalBatches > len(sorted) {
+		totalBatches = len(sorted)
+	}
+	slot := batchIdx % totalBatches
+	if slot < 0 {
+		slot += totalBatches
+	}
+	start := slot * len(sorted) / totalBatches
+	end := (slot + 1) * len(sorted) / totalBatches
+	if end <= start {
+		end = min(len(sorted), start+1)
+	}
+	return append([]string(nil), sorted[start:end]...)
+}
+
 func appendUniqueVIP(dst []string, vip string) []string {
 	clean := strings.TrimSpace(vip)
 	if clean == "" || slices.Contains(dst, clean) {
@@ -954,11 +1011,13 @@ type warmupBatchSummary struct {
 	Total          int
 	Done           int
 	HITCount       int
+	L1ColdHITCount int // EO-Cache-Status: HIT without Age header (L1 evicted -> slow L1->L2 pull)
 	MissedCount    int
 	FastMissCount  int // MISS with TTFB < 450ms (likely absorbed by domestic L2 shield)
 	SlowMissCount  int // MISS with TTFB >= 450ms (likely crossed Pacific to R2)
 	MissTTFBTotal  time.Duration
-	SlowHITVIPs    []string // VIPs where HIT or MISS crossed slow TTFB threshold during canary checks
+	SlowHITVIPs    []string // VIPs with repeated slow HITs (>=1200ms) during canary checks
+	L1ColdVIPs     []string // VIPs returning EdgeOne HIT without Age header (L1 disk evicted)
 	MissedVIPs     []string
 	Warmed         int
 	Deferred       int
@@ -2169,20 +2228,40 @@ func warmSingleVIPURLWithBytes(ctx context.Context, entry *vipHTTPClientEntry, r
 	return hit, fetched, err
 }
 
+type warmProbeResult struct {
+	IsHIT     bool
+	L1ColdHIT bool // EdgeOne EO-Cache-Status: HIT without a valid Age header (L1 evicted, served via L2)
+	Bytes     int64
+	TTFB      time.Duration
+}
+
+func hasValidCacheAgeHeader(h http.Header) bool {
+	raw := strings.TrimSpace(h.Get("Age"))
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.Atoi(raw)
+	return err == nil && v >= 0
+}
+
 // warmSingleVIPURLWithMetrics performs a full GET read to EOF (verifying Content-Length) and measures
 // server TTFB excluding DNS/TCP/TLS setup via httptrace so fast domestic L2 MISSes can be distinguished
 // from slow cross-Pacific R2 origin pulls.
 func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (bool, int64, time.Duration, error) {
+	res, err := warmSingleVIPURLDetailed(ctx, entry, rawURL, maxAttempts)
+	return res.IsHIT, res.Bytes, res.TTFB, err
+}
+
+func warmSingleVIPURLDetailed(ctx context.Context, entry *vipHTTPClientEntry, rawURL string, maxAttempts int) (warmProbeResult, error) {
+	var res warmProbeResult
 	if entry == nil {
-		return false, 0, 0, errors.New("VIP 客户端未就绪")
+		return res, errors.New("VIP 客户端未就绪")
 	}
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	var lastStatus int
-	var totalBytes int64
-	var lastTTFB time.Duration
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			baseDelay := getWarmupRetryDelay()
@@ -2194,11 +2273,11 @@ func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry,
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return false, totalBytes, lastTTFB, ctx.Err()
+				return res, ctx.Err()
 			case <-timer.C:
 			}
 			if err := waitGlobalWarmupPace(ctx); err != nil {
-				return false, totalBytes, lastTTFB, err
+				return res, err
 			}
 		}
 		lastStatus = 0
@@ -2213,7 +2292,7 @@ func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry,
 		}
 		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, rawURL, nil)
 		if err != nil {
-			return false, totalBytes, lastTTFB, err
+			return res, err
 		}
 		req.Header.Set("User-Agent", "Paddock-CDN-Warmer/1.0")
 		reqStart := time.Now()
@@ -2221,17 +2300,17 @@ func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry,
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
-				return false, totalBytes, lastTTFB, ctx.Err()
+				return res, ctx.Err()
 			}
 			continue
 		}
 		if !firstByteAt.IsZero() && !wroteAt.IsZero() && !firstByteAt.Before(wroteAt) {
-			lastTTFB = firstByteAt.Sub(wroteAt)
+			res.TTFB = firstByteAt.Sub(wroteAt)
 		} else {
-			lastTTFB = time.Since(reqStart)
+			res.TTFB = time.Since(reqStart)
 		}
 		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, warmupRequestBodyLimit))
-		totalBytes += n
+		res.Bytes += n
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -2245,7 +2324,7 @@ func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry,
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return false, totalBytes, lastTTFB, fmt.Errorf("HTTP %d", resp.StatusCode)
+			return res, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		if readErr != nil {
 			lastErr = readErr
@@ -2257,12 +2336,16 @@ func warmSingleVIPURLWithMetrics(ctx context.Context, entry *vipHTTPClientEntry,
 		}
 		eoStatus := strings.ToUpper(strings.TrimSpace(resp.Header.Get("EO-Cache-Status")))
 		xCache := strings.ToUpper(strings.TrimSpace(resp.Header.Get("X-Cache")))
-		return eoStatus == "HIT" || strings.HasPrefix(xCache, "HIT"), totalBytes, lastTTFB, nil
+		res.IsHIT = eoStatus == "HIT" || strings.HasPrefix(xCache, "HIT")
+		// Empirically verified on EdgeOne: a warm L1 disk HIT always carries an Age header, whereas an L1-evicted
+		// VIP pulling through L2 still reports EO-Cache-Status: HIT but omits Age (~8x slower under concurrency).
+		res.L1ColdHIT = eoStatus == "HIT" && !hasValidCacheAgeHeader(resp.Header)
+		return res, nil
 	}
 	if lastErr != nil {
-		return false, totalBytes, lastTTFB, lastErr
+		return res, lastErr
 	}
-	return false, totalBytes, lastTTFB, errors.New("CDN 预热重试耗尽")
+	return res, errors.New("CDN 预热重试耗尽")
 }
 
 // QueryPublishedR2Keys lists all published R2 cover, slot preview, and optionally .aliv blob keys from Postgres.
@@ -2685,7 +2768,13 @@ func runFullGetWarmupOnVIPs(
 	deadVIPs := make(map[string]bool)
 	vipFailStreak := make(map[string]int)
 	missedVIPSet := make(map[string]struct{})
+	l1ColdVIPSet := make(map[string]struct{})
+	slowVIPCounts := make(map[string]int)
 	slowVIPSet := make(map[string]struct{})
+	strikeLimit := deadVIPStrikeThreshold
+	if summary.VIPCount < 6 {
+		strikeLimit = warmupRescueStrikeThreshold
+	}
 	var wg sync.WaitGroup
 	workers := min(warmupMaxWorkers, len(targets))
 	for i := 0; i < workers; i++ {
@@ -2718,35 +2807,41 @@ func runFullGetWarmupOnVIPs(
 					continue
 				}
 				entry := clients[vk]
-				isHIT, fetched, ttfb, pErr := warmSingleVIPURLWithMetrics(ctx, entry, t.url, 2)
+				probe, pErr := warmSingleVIPURLDetailed(ctx, entry, t.url, 2)
 				if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
 					return
 				}
 
 				mu.Lock()
 				summary.Done++
-				summary.BytesFetched += fetched
+				summary.BytesFetched += probe.Bytes
 				if pErr != nil {
 					summary.Failed++
-					if summary.VIPCount >= 6 && !strings.Contains(pErr.Error(), "429") {
+					if !strings.Contains(pErr.Error(), "429") {
 						vipFailStreak[vk]++
-						if vipFailStreak[vk] >= deadVIPStrikeThreshold {
+						if vipFailStreak[vk] >= strikeLimit {
 							deadVIPs[vk] = true
 						}
 					}
 				} else {
 					delete(vipFailStreak, vk)
-					if isHIT {
+					if probe.IsHIT {
 						summary.HITCount++
-						if slowTTFBThreshold > 0 && ttfb >= slowTTFBThreshold {
-							slowVIPSet[t.vip] = struct{}{}
+						if probe.L1ColdHIT {
+							summary.L1ColdHITCount++
+							l1ColdVIPSet[t.vip] = struct{}{}
+						} else if slowTTFBThreshold > 0 && probe.TTFB >= slowTTFBThreshold {
+							slowVIPCounts[t.vip]++
+							if slowVIPCounts[t.vip] >= warmupCanarySlowMinHits || probe.TTFB >= slowTTFBThreshold*2 {
+								slowVIPSet[t.vip] = struct{}{}
+							}
 						}
 					} else {
 						summary.MissedCount++
 						summary.Warmed++
-						summary.MissTTFBTotal += ttfb
+						summary.MissTTFBTotal += probe.TTFB
 						missedVIPSet[t.vip] = struct{}{}
-						if ttfb >= warmupFastMissThreshold {
+						if probe.TTFB >= warmupFastMissThreshold {
 							summary.SlowMissCount++
 						} else {
 							summary.FastMissCount++
@@ -2761,10 +2856,14 @@ func runFullGetWarmupOnVIPs(
 	for v := range missedVIPSet {
 		summary.MissedVIPs = append(summary.MissedVIPs, v)
 	}
+	for v := range l1ColdVIPSet {
+		summary.L1ColdVIPs = append(summary.L1ColdVIPs, v)
+	}
 	for v := range slowVIPSet {
 		summary.SlowHITVIPs = append(summary.SlowHITVIPs, v)
 	}
 	slices.Sort(summary.MissedVIPs)
+	slices.Sort(summary.L1ColdVIPs)
 	slices.Sort(summary.SlowHITVIPs)
 	if summary.Done < summary.Total || ctx.Err() != nil {
 		summary.Truncated = true
@@ -2929,6 +3028,42 @@ func buildRotatingKeepWarmKeys(ctx context.Context, pool *pgxpool.Pool, vipCount
 	return buildRotatingKeysFromCatalog(previews, blobs, blobSizes, vipCount, maxTotalBytes, cursor), nil
 }
 
+func resolveAllMainlandKeepWarmVIPMap(ctx context.Context, cfg *LiveryStorageConfig) (map[string][]string, int, error) {
+	vipsByBase := make(map[string][]string)
+	uniqueSet := make(map[string]struct{})
+	load := func(base string) error {
+		if base == "" {
+			return nil
+		}
+		if _, exists := vipsByBase[base]; exists {
+			return nil
+		}
+		u, err := url.Parse(base)
+		if err != nil {
+			return err
+		}
+		all, err := DiscoverAllMainlandVIPs(ctx, u.Host)
+		if err != nil {
+			return err
+		}
+		if len(all) == 0 {
+			return nil
+		}
+		vipsByBase[base] = all
+		for _, v := range all {
+			uniqueSet[v] = struct{}{}
+		}
+		return nil
+	}
+	if err := load(cfg.EffectivePreviewBase()); err != nil {
+		return nil, 0, err
+	}
+	if err := load(cfg.EffectiveBlobBase()); err != nil {
+		return nil, 0, err
+	}
+	return vipsByBase, len(uniqueSet), nil
+}
+
 func resolveKeepWarmVIPMap(ctx context.Context, cfg *LiveryStorageConfig, useCore bool, maxCore int) (map[string][]string, int, error) {
 	vipsByBase := make(map[string][]string)
 	uniqueSet := make(map[string]struct{})
@@ -2996,6 +3131,16 @@ func filterVIPMap(vipsByBase map[string][]string, allow map[string]bool) map[str
 	return out
 }
 
+func countUniqueVIPsInMap(vipsByBase map[string][]string) int {
+	seen := make(map[string]struct{})
+	for _, list := range vipsByBase {
+		for _, v := range list {
+			seen[v] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
 func runCanaryAndRescueOnVIPMap(
 	ctx context.Context,
 	cfg *LiveryStorageConfig,
@@ -3006,7 +3151,11 @@ func runCanaryAndRescueOnVIPMap(
 	lastRescue map[string]time.Time,
 	now time.Time,
 ) (warmupBatchSummary, error) {
-	canaryKeys := selectCanaryKeys(previews, blobs, canaryCursor, warmupCanaryPerKind)
+	perKind := warmupCanaryPerKind
+	if countUniqueVIPsInMap(vipsByBase) > warmupCoreVIPCount {
+		perKind = warmupCanaryAllVIPPerKind
+	}
+	canaryKeys := selectCanaryKeys(previews, blobs, canaryCursor, perKind)
 	canarySummary, err := runFullGetWarmupOnVIPs(ctx, cfg, canaryKeys, vipsByBase, warmupCanarySlowTTFB)
 	if err != nil {
 		return canarySummary, err
@@ -3014,6 +3163,9 @@ func runCanaryAndRescueOnVIPMap(
 
 	needRescue := make(map[string]bool)
 	for _, v := range canarySummary.MissedVIPs {
+		needRescue[v] = true
+	}
+	for _, v := range canarySummary.L1ColdVIPs {
 		needRescue[v] = true
 	}
 	for _, v := range canarySummary.SlowHITVIPs {
@@ -3039,7 +3191,11 @@ func runCanaryAndRescueOnVIPMap(
 		rescueAllow[v] = true
 	}
 	rescueMap := filterVIPMap(vipsByBase, rescueAllow)
-	rescueKeys := buildRotatingKeysFromCatalog(previews, blobs, blobSizes, len(rescueList), warmupCoreFullMaxBytes, fullCursor)
+	rescueBudget := max(warmupCoreFullMaxBytes, int64(len(rescueList))*int64(512*1024*1024))
+	if rescueBudget > warmupAllFullMaxBytes {
+		rescueBudget = warmupAllFullMaxBytes
+	}
+	rescueKeys := buildRotatingKeysFromCatalog(previews, blobs, blobSizes, len(rescueList), rescueBudget, fullCursor)
 	rescueSummary, rErr := runFullGetWarmupOnVIPs(ctx, cfg, rescueKeys, rescueMap, 0)
 
 	// Merge canary + rescue metrics for unified observability logging.
@@ -3047,6 +3203,7 @@ func runCanaryAndRescueOnVIPMap(
 	canarySummary.Total += rescueSummary.Total
 	canarySummary.Done += rescueSummary.Done
 	canarySummary.HITCount += rescueSummary.HITCount
+	canarySummary.L1ColdHITCount += rescueSummary.L1ColdHITCount
 	canarySummary.MissedCount += rescueSummary.MissedCount
 	canarySummary.FastMissCount += rescueSummary.FastMissCount
 	canarySummary.SlowMissCount += rescueSummary.SlowMissCount
@@ -3059,9 +3216,9 @@ func runCanaryAndRescueOnVIPMap(
 	return canarySummary, rErr
 }
 
-// RunKeepWarmCanaryCycle executes full-GET canary checks across the orthogonal core L2 anchors.
-// Any anchor returning non-HIT or slow TTFB (>=600ms) immediately triggers a scoped full-GET rescue sweep
-// on that anchor (subject to a 30m per-anchor cooldown).
+// RunKeepWarmCanaryCycle executes full-GET canary checks across ALL discovered mainland unicast VIPs.
+// Any VIP returning non-HIT, L1-evicted HIT (missing Age header), or repeated slow TTFB (>=1200ms)
+// immediately triggers a scoped full-GET rescue sweep on that VIP (subject to a 30m per-VIP cooldown).
 func RunKeepWarmCanaryCycle(ctx context.Context, pool *pgxpool.Pool, canaryCursor, fullCursor *int, lastRescue map[string]time.Time) (warmupBatchSummary, bool, error) {
 	var zero warmupBatchSummary
 	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
@@ -3074,7 +3231,7 @@ func RunKeepWarmCanaryCycle(ctx context.Context, pool *pgxpool.Pool, canaryCurso
 	if cfg.EffectivePreviewBase() == "" && cfg.EffectiveBlobBase() == "" {
 		return zero, false, nil
 	}
-	vipsByBase, vipCount, vErr := resolveKeepWarmVIPMap(ctx, cfg, true, warmupCoreVIPCount)
+	vipsByBase, vipCount, vErr := resolveAllMainlandKeepWarmVIPMap(ctx, cfg)
 	if vErr != nil || vipCount == 0 {
 		return zero, false, vErr
 	}
@@ -3086,6 +3243,85 @@ func RunKeepWarmCanaryCycle(ctx context.Context, pool *pgxpool.Pool, canaryCurso
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
 	summary, wErr := runCanaryAndRescueOnVIPMap(runCtx, cfg, previews, blobs, blobSizes, vipsByBase, canaryCursor, fullCursor, lastRescue, time.Now())
+	return summary, true, wErr
+}
+
+// RunKeepWarmAllFullCycle executes a full GET L1 refresh over ALL discovered mainland unicast VIPs
+// (core L2 anchors ordered first, followed by every edge VIP), rotating via cursor if > maxTotalBytes.
+func RunKeepWarmAllFullCycle(ctx context.Context, pool *pgxpool.Pool, maxTotalBytes int64, cursor *int) (warmupBatchSummary, bool, error) {
+	var zero warmupBatchSummary
+	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
+		return zero, false, nil
+	}
+	cfg, err := LoadLiveryStorageConfig(ctx, pool)
+	if err != nil || cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+		return zero, false, err
+	}
+	if cfg.EffectivePreviewBase() == "" && cfg.EffectiveBlobBase() == "" {
+		return zero, false, nil
+	}
+	vipsByBase, vipCount, vErr := resolveAllMainlandKeepWarmVIPMap(ctx, cfg)
+	if vErr != nil || vipCount == 0 {
+		return zero, false, vErr
+	}
+	keys, kErr := buildRotatingKeepWarmKeys(ctx, pool, vipCount, maxTotalBytes, cursor)
+	if kErr != nil || len(keys) == 0 {
+		return zero, false, kErr
+	}
+	runTimeout := dynamicKeepWarmTimeout(len(keys), vipCount, 20*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	summary, wErr := runFullGetWarmupOnVIPs(runCtx, cfg, keys, vipsByBase, 0)
+	return summary, true, wErr
+}
+
+// RunKeepWarmBatchFullCycle refreshes one 1/totalBatches slice of all discovered mainland unicast VIPs
+// so every regional edge L1 disk receives a smooth full-library GET refresh without traffic spikes.
+func RunKeepWarmBatchFullCycle(ctx context.Context, pool *pgxpool.Pool, maxTotalBytes int64, vipBatchIdx *int, blobCursor *int) (warmupBatchSummary, bool, error) {
+	var zero warmupBatchSummary
+	if pool == nil || LiveryCDNWarmup.Status().Running || IsPublishWarmupActive() {
+		return zero, false, nil
+	}
+	cfg, err := LoadLiveryStorageConfig(ctx, pool)
+	if err != nil || cfg == nil || cfg.Mode != LiveryStorageModeR2 || !cfg.CDNAutoWarm {
+		return zero, false, err
+	}
+	if cfg.EffectivePreviewBase() == "" && cfg.EffectiveBlobBase() == "" {
+		return zero, false, nil
+	}
+	allByBase, allCount, vErr := resolveAllMainlandKeepWarmVIPMap(ctx, cfg)
+	if vErr != nil || allCount == 0 {
+		return zero, false, vErr
+	}
+	idx := 0
+	if vipBatchIdx != nil {
+		idx = *vipBatchIdx
+		*vipBatchIdx = (idx + 1) % warmupFullBatchDivisor
+	}
+	batchByBase := make(map[string][]string, len(allByBase))
+	uniqueSet := make(map[string]struct{})
+	for base, list := range allByBase {
+		slice := selectVIPBatch(list, idx, warmupFullBatchDivisor)
+		if len(slice) == 0 {
+			continue
+		}
+		batchByBase[base] = slice
+		for _, v := range slice {
+			uniqueSet[v] = struct{}{}
+		}
+	}
+	vipCount := len(uniqueSet)
+	if vipCount == 0 {
+		return zero, false, nil
+	}
+	keys, kErr := buildRotatingKeepWarmKeys(ctx, pool, vipCount, maxTotalBytes, blobCursor)
+	if kErr != nil || len(keys) == 0 {
+		return zero, false, kErr
+	}
+	runTimeout := dynamicKeepWarmTimeout(len(keys), vipCount, 15*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	summary, wErr := runFullGetWarmupOnVIPs(runCtx, cfg, keys, batchByBase, 0)
 	return summary, true, wErr
 }
 
@@ -3157,26 +3393,29 @@ func logKeepWarmSummary(mode string, summary warmupBatchSummary, ran bool, err e
 		rescued = strings.Join(summary.RescuedAnchors, ",")
 	}
 	if err != nil || summary.Truncated {
-		common.SysWarn("cdn-keepwarm", "%s incomplete: anchors=%d(%s) keys=%d done=%d/%d hit=%d miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB truncated=%v elapsed=%s err=%v",
+		common.SysWarn("cdn-keepwarm", "%s incomplete: vips=%d(%s) keys=%d done=%d/%d hit=%d(l1_cold=%d) miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB truncated=%v elapsed=%s err=%v",
 			mode, summary.VIPCount, strings.Join(summary.VIPs, ","), summary.KeyCount, summary.Done, summary.Total,
-			summary.HITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
+			summary.HITCount, summary.L1ColdHITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
 			summary.Warmed, rescued, summary.Failed, mb, summary.Truncated, elapsed.Round(time.Second), err)
 		return
 	}
-	common.SysInfo("cdn-keepwarm", "%s done: anchors=%d(%s) keys=%d done=%d/%d hit=%d miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB elapsed=%s",
+	common.SysInfo("cdn-keepwarm", "%s done: vips=%d(%s) keys=%d done=%d/%d hit=%d(l1_cold=%d) miss=%d(fast=%d,slow=%d,avg_ttfb=%dms) warmed=%d rescued=%s failed=%d bytes=%.1fMiB elapsed=%s",
 		mode, summary.VIPCount, strings.Join(summary.VIPs, ","), summary.KeyCount, summary.Done, summary.Total,
-		summary.HITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
+		summary.HITCount, summary.L1ColdHITCount, summary.MissedCount, summary.FastMissCount, summary.SlowMissCount, avgMissMs,
 		summary.Warmed, rescued, summary.Failed, mb, elapsed.Round(time.Second))
 }
 
-// StartLiveryPreviewKeepWarmLoop runs strictly full-GET dual-track warming over ISP+region-orthogonal core L2 anchors:
-// 1) Boot + every 6h: full GET sweep across all previews and .aliv blobs (byte-budget cursor rotation >2GiB);
-// 2) Every 15m: 8-object full-GET canary check per anchor, immediately rescuing any anchor that MISSes or stalls (>=600ms).
+// StartLiveryPreviewKeepWarmLoop runs strictly full-GET L1 warming over ALL discovered mainland unicast VIPs:
+// 1) Boot: full GET sweep across every mainland VIP (core L2 anchors first, then all edge VIPs);
+// 2) Every 1h (every 4th 15m tick): rotating 1/4 batch full GET sweep so 100% of mainland VIPs refresh every 4h;
+// 3) Other 15m ticks: full-GET canary check across ALL mainland VIPs, immediately rescuing any VIP with MISS,
+//    L1-evicted HIT (missing Age header), or repeated slow TTFB (>=1200ms).
 func StartLiveryPreviewKeepWarmLoop(ctx context.Context, pool *pgxpool.Pool) {
 	if pool == nil {
 		return
 	}
 	blobCursor := 0
+	vipBatchCursor := 0
 	canaryCursor := 0
 	lastRescue := make(map[string]time.Time)
 
@@ -3187,29 +3426,29 @@ func StartLiveryPreviewKeepWarmLoop(ctx context.Context, pool *pgxpool.Pool) {
 		return
 	case <-bootTimer.C:
 		t0 := time.Now()
-		summary, ran, err := RunKeepWarmCoreFullCycle(ctx, pool, warmupCoreFullMaxBytes, &blobCursor)
-		logKeepWarmSummary("boot-core-full-get", summary, ran, err, time.Since(t0))
+		summary, ran, err := RunKeepWarmAllFullCycle(ctx, pool, warmupAllFullMaxBytes, &blobCursor)
+		logKeepWarmSummary("boot-all-full-get", summary, ran, err, time.Since(t0))
 	}
 
 	ticker := time.NewTicker(warmupCanaryInterval)
 	defer ticker.Stop()
 
 	tickNum := 0
-	fullEveryTicks := int(warmupCoreFullInterval / warmupCanaryInterval) // 24 * 15m = 6h
+	batchEveryTicks := max(1, int(warmupFullBatchInterval/warmupCanaryInterval)) // 4 * 15m = 1h (4h full mainland rotation)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			tickNum++
-			if tickNum%fullEveryTicks == 0 {
+			if tickNum%batchEveryTicks == 0 {
 				t0 := time.Now()
-				summary, ran, err := RunKeepWarmCoreFullCycle(ctx, pool, warmupCoreFullMaxBytes, &blobCursor)
-				logKeepWarmSummary("core-full-get", summary, ran, err, time.Since(t0))
+				summary, ran, err := RunKeepWarmBatchFullCycle(ctx, pool, warmupCoreFullMaxBytes, &vipBatchCursor, &blobCursor)
+				logKeepWarmSummary("vip-batch-full-get", summary, ran, err, time.Since(t0))
 			} else {
 				t0 := time.Now()
 				summary, ran, err := RunKeepWarmCanaryCycle(ctx, pool, &canaryCursor, &blobCursor, lastRescue)
-				logKeepWarmSummary("core-canary-get", summary, ran, err, time.Since(t0))
+				logKeepWarmSummary("all-canary-get", summary, ran, err, time.Since(t0))
 			}
 		}
 	}

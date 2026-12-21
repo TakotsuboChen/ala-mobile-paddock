@@ -896,6 +896,7 @@ func TestCDNWarmup_CoreL2AnchorsCanaryRescueAndMetrics(t *testing.T) {
 			}
 			healthyGets.Add(1)
 			w.Header().Set("EO-Cache-Status", "HIT")
+			w.Header().Set("Age", "120")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(payload))
 		}))
@@ -915,6 +916,7 @@ func TestCDNWarmup_CoreL2AnchorsCanaryRescueAndMetrics(t *testing.T) {
 				return
 			}
 			w.Header().Set("EO-Cache-Status", "HIT")
+			w.Header().Set("Age", "120")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(payload))
 		}))
@@ -962,6 +964,96 @@ func TestCDNWarmup_CoreL2AnchorsCanaryRescueAndMetrics(t *testing.T) {
 		}
 		if len(summary2.RescuedAnchors) != 0 {
 			t.Fatalf("expected rescue suppressed by cooldown, got %v", summary2.RescuedAnchors)
+		}
+	})
+
+	t.Run("L1ColdHITWithoutAgeTriggersScopedRescueWhileSingleSlowJitterDoesNot", func(t *testing.T) {
+		previews := []string{"liveries/previews/p1.jpg", "liveries/previews/p2.jpg"}
+		blobs := []string{"liveries/blobs/b1.aliv", "liveries/blobs/b2.aliv", "liveries/blobs/b3.aliv", "liveries/blobs/b4.aliv"}
+		sizes := map[string]int64{}
+		for _, b := range blobs {
+			sizes[b] = 16
+		}
+		const payload = "0123456789abcdef"
+
+		// Warm VIP with valid Age header and one transient slow jitter (~1.25s) must NOT trigger a full rescue storm.
+		var warmJitterCalls atomic.Int32
+		warmJitterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if warmJitterCalls.Add(1) == 1 {
+				time.Sleep(1250 * time.Millisecond)
+			}
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.Header().Set("Age", "3600")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer warmJitterSrv.Close()
+
+		// L1-evicted VIP reports EO-Cache-Status: HIT without Age header -> MUST trigger scoped full rescue.
+		var coldL1Calls atomic.Int32
+		coldL1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			coldL1Calls.Add(1)
+			w.Header().Set("EO-Cache-Status", "HIT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+		}))
+		defer coldL1Srv.Close()
+
+		warmVIP := strings.TrimPrefix(warmJitterSrv.URL, "http://")
+		coldVIP := strings.TrimPrefix(coldL1Srv.URL, "http://")
+		restore := SetCDNWarmupTestOverrides(func(_ context.Context, _ string) ([]string, error) {
+			return []string{warmVIP, coldVIP}, nil
+		}, 1*time.Millisecond, 1*time.Millisecond)
+		defer restore()
+
+		cfg := &LiveryStorageConfig{
+			Mode:           LiveryStorageModeR2,
+			PublicBase:     "http://l1cold-test.takotsubo.invalid",
+			BlobPublicBase: "http://l1cold-test.takotsubo.invalid",
+			CDNAutoWarm:    true,
+		}
+		vips := map[string][]string{cfg.PublicBase: {warmVIP, coldVIP}}
+		lastRescue := make(map[string]time.Time)
+		c1, f1 := 0, 0
+		summary, err := runCanaryAndRescueOnVIPMap(context.Background(), cfg, previews, blobs, sizes, vips, &c1, &f1, lastRescue, time.Now())
+		if err != nil {
+			t.Fatalf("unexpected canary error: %v", err)
+		}
+		if summary.L1ColdHITCount == 0 {
+			t.Fatalf("expected L1ColdHITCount > 0, got %+v", summary)
+		}
+		if len(summary.RescuedAnchors) != 1 || summary.RescuedAnchors[0] != coldVIP {
+			t.Fatalf("expected ONLY coldVIP rescued (not warmJitterVIP), got %v", summary.RescuedAnchors)
+		}
+		if warmJitterCalls.Load() >= coldL1Calls.Load() {
+			t.Fatalf("expected coldVIP to receive full rescue while warmVIP only got canary: warm=%d cold=%d", warmJitterCalls.Load(), coldL1Calls.Load())
+		}
+	})
+
+	t.Run("SelectVIPBatchRotatesAllMainlandVIPsWith100PercentCoverage", func(t *testing.T) {
+		vips := []string{
+			"111.42.114.71", "112.28.174.246", "112.84.131.71", "113.142.27.122",
+			"113.240.66.67", "116.153.78.57", "117.163.60.28", "117.69.71.130",
+			"123.125.246.68", "123.6.40.77", "124.72.129.118", "211.136.106.223",
+			"211.97.84.91", "36.150.72.68", "49.119.128.44",
+		}
+		seen := make(map[string]int, len(vips))
+		for b := 0; b < warmupFullBatchDivisor; b++ {
+			batch := selectVIPBatch(vips, b, warmupFullBatchDivisor)
+			if len(batch) == 0 {
+				t.Fatalf("batch %d unexpectedly empty", b)
+			}
+			for _, v := range batch {
+				seen[v]++
+			}
+		}
+		if len(seen) != len(vips) {
+			t.Fatalf("expected all %d VIPs covered in %d batches, got %d", len(vips), warmupFullBatchDivisor, len(seen))
+		}
+		for v, cnt := range seen {
+			if cnt != 1 {
+				t.Fatalf("expected VIP %s covered exactly once per rotation, got %d", v, cnt)
+			}
 		}
 	})
 
