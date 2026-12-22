@@ -3361,9 +3361,15 @@ func MobileLiverySubmissionProofGet(pool *pgxpool.Pool, garage *service.GarageCo
 
 		var submitterID uuid.UUID
 		var proofsRaw []byte
-		if err := pool.QueryRow(ctx, `
+		err = pool.QueryRow(ctx, `
 			SELECT submitter_id, proof_images_json FROM livery_submissions WHERE id = $1
-		`, subID).Scan(&submitterID, &proofsRaw); err != nil {
+		`, subID).Scan(&submitterID, &proofsRaw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = pool.QueryRow(ctx, `
+				SELECT submitter_id, proof_images_json FROM livery_submission_review_events WHERE id = $1
+			`, subID).Scan(&submitterID, &proofsRaw)
+		}
+		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -3470,9 +3476,15 @@ func MobileLiverySubmissionPreviewGet(pool *pgxpool.Pool, garage *service.Garage
 		var targetPackID *uuid.UUID
 		var status string
 		var itemsRaw []byte
-		if err := pool.QueryRow(ctx, `
+		err = pool.QueryRow(ctx, `
 			SELECT submitter_id, target_pack_id, status, items_json FROM livery_submissions WHERE id = $1
-		`, subID).Scan(&submitterID, &targetPackID, &status, &itemsRaw); err != nil {
+		`, subID).Scan(&submitterID, &targetPackID, &status, &itemsRaw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = pool.QueryRow(ctx, `
+				SELECT submitter_id, target_pack_id, status, items_json FROM livery_submission_review_events WHERE id = $1
+			`, subID).Scan(&submitterID, &targetPackID, &status, &itemsRaw)
+		}
+		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -3957,22 +3969,54 @@ func MobileLiveryModQueue(pool *pgxpool.Pool) gin.HandlerFunc {
 		var rows pgx.Rows
 		if isHistory {
 			_ = pool.QueryRow(ctx, `
-				SELECT COUNT(*) FROM livery_submissions
-				WHERE status IN ('approved', 'rejected_editable', 'deleted_violation', 'mod_removed')
+				SELECT (
+					SELECT COUNT(*) FROM livery_submissions s
+					WHERE s.status IN ('approved', 'deleted_violation')
+					   OR (
+					       s.status IN ('rejected_editable', 'mod_removed')
+					       AND NOT EXISTS (
+					           SELECT 1 FROM livery_submission_review_events e
+					           WHERE e.submission_id = s.id AND e.status = s.status
+					       )
+					   )
+				) + (
+					SELECT COUNT(*) FROM livery_submission_review_events
+				)
 			`).Scan(&total)
 			rows, err = pool.Query(ctx, `
-				SELECT s.id, s.submitter_id, COALESCE(su.username, ''), s.action_type, s.target_pack_id,
-				       s.status, s.meta_json, s.items_json, s.proof_images_json, p.is_original, COALESCE(p.description, ''),
-				       s.claimed_by, COALESCE(cu.username, ''),
-				       s.claim_expires_at, s.created_at, s.updated_at,
-				       COALESCE(ru.username, ''), s.review_reason, s.penalty_kind, s.penalty_days, s.reviewed_at
-				FROM livery_submissions s
-				LEFT JOIN livery_packs p ON p.id = s.target_pack_id
-				LEFT JOIN users su ON su.id = s.submitter_id
-				LEFT JOIN users cu ON cu.id = s.claimed_by
-				LEFT JOIN users ru ON ru.id = s.reviewed_by
-				WHERE s.status IN ('approved', 'rejected_editable', 'deleted_violation', 'mod_removed')
-				ORDER BY COALESCE(s.reviewed_at, s.updated_at) DESC, s.id DESC
+				WITH history_entries AS (
+					SELECT s.id, s.submitter_id, s.action_type, s.target_pack_id,
+					       s.status, s.meta_json, s.items_json, s.proof_images_json,
+					       s.claimed_by, s.claim_expires_at, s.created_at, s.updated_at,
+					       s.reviewed_by, s.review_reason, s.penalty_kind, s.penalty_days, s.reviewed_at
+					FROM livery_submissions s
+					WHERE s.status IN ('approved', 'deleted_violation')
+					   OR (
+					       s.status IN ('rejected_editable', 'mod_removed')
+					       AND NOT EXISTS (
+					           SELECT 1 FROM livery_submission_review_events e
+					           WHERE e.submission_id = s.id AND e.status = s.status
+					       )
+					   )
+					UNION ALL
+					SELECT e.id, e.submitter_id, e.action_type, e.target_pack_id,
+					       e.status, e.meta_json, e.items_json, e.proof_images_json,
+					       NULL::uuid AS claimed_by, NULL::timestamptz AS claim_expires_at,
+					       e.submitted_at AS created_at, e.reviewed_at AS updated_at,
+					       e.reviewed_by, e.review_reason, e.penalty_kind, e.penalty_days, e.reviewed_at
+					FROM livery_submission_review_events e
+				)
+				SELECT h.id, h.submitter_id, COALESCE(su.username, ''), h.action_type, h.target_pack_id,
+				       h.status, h.meta_json, h.items_json, h.proof_images_json, p.is_original, COALESCE(p.description, ''),
+				       h.claimed_by, COALESCE(cu.username, ''),
+				       h.claim_expires_at, h.created_at, h.updated_at,
+				       COALESCE(ru.username, ''), h.review_reason, h.penalty_kind, h.penalty_days, h.reviewed_at
+				FROM history_entries h
+				LEFT JOIN livery_packs p ON p.id = h.target_pack_id
+				LEFT JOIN users su ON su.id = h.submitter_id
+				LEFT JOIN users cu ON cu.id = h.claimed_by
+				LEFT JOIN users ru ON ru.id = h.reviewed_by
+				ORDER BY COALESCE(h.reviewed_at, h.updated_at) DESC, h.id DESC
 				LIMIT $1 OFFSET $2
 			`, limit, offset)
 		} else {
@@ -4187,6 +4231,25 @@ func MobileLiveryModSubmissionDetail(pool *pgxpool.Pool) gin.HandlerFunc {
 			&claimedBy, &claimName, &claimExp, &createdAt, &updatedAt,
 			&revName, &revReason, &pKind, &pDays, &revAt,
 		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = pool.QueryRow(ctx, `
+				SELECT e.submitter_id, COALESCE(su.username, ''), e.action_type, e.target_pack_id,
+				       e.status, e.meta_json, e.items_json, e.proof_images_json, p.is_original, COALESCE(p.description, ''),
+				       NULL::uuid, '',
+				       NULL::timestamptz, e.submitted_at, e.reviewed_at,
+				       COALESCE(ru.username, ''), e.review_reason, e.penalty_kind, e.penalty_days, e.reviewed_at
+				FROM livery_submission_review_events e
+				LEFT JOIN livery_packs p ON p.id = e.target_pack_id
+				LEFT JOIN users su ON su.id = e.submitter_id
+				LEFT JOIN users ru ON ru.id = e.reviewed_by
+				WHERE e.id = $1
+			`, subID).Scan(
+				&rSubUID, &subName, &actionType, &targetPackID,
+				&status, &metaRaw, &itemsRaw, &proofsRaw, &packIsOrig, &packDesc,
+				&claimedBy, &claimName, &claimExp, &createdAt, &updatedAt,
+				&revName, &revReason, &pKind, &pDays, &revAt,
+			)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			common.MobileError(c, http.StatusNotFound, "审核单不存在")
 			return
@@ -4640,7 +4703,14 @@ func executeSubmissionDecision(
 	proofs, _ := model.ParseProofImagesJSON(proofsRaw)
 
 	if req.Decision == "reject_editable" {
-		if _, err := pool.Exec(ctx, `
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return http.StatusInternalServerError, "创建事务失败", nil
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		var submittedAt, reviewedAt time.Time
+		if err := tx.QueryRow(ctx, `
 			UPDATE livery_submissions
 			SET status = 'rejected_editable',
 			    lock_key = NULL,
@@ -4653,12 +4723,25 @@ func executeSubmissionDecision(
 			    reviewed_at = now(),
 			    updated_at = now()
 			WHERE id = $1
-		`, subID, reviewerUserID, req.Reason); err != nil {
+			RETURNING created_at, reviewed_at
+		`, subID, reviewerUserID, req.Reason).Scan(&submittedAt, &reviewedAt); err != nil {
 			return http.StatusInternalServerError, "保存打回结果失败", nil
 		}
-		model.WriteAppLog(pool, "info", "livery", "reject_livery", actorName,
+		if err := insertLiveryReviewEventTx(
+			ctx, tx,
+			subID, submitterID, actionType, targetPackID, "rejected_editable",
+			metaRaw, staged, proofs,
+			reviewerUserID, req.Reason, "none", 0,
+			submittedAt, reviewedAt,
+		); err != nil {
+			return http.StatusInternalServerError, "保存打回历史失败", nil
+		}
+		_ = model.WriteAppLogTx(ctx, tx, "info", "livery", "reject_livery", actorName,
 			fmt.Sprintf("打回涂装：%s（%s）", meta.Title, req.Reason),
 			map[string]any{"submission_id": subID.String()})
+		if err := tx.Commit(ctx); err != nil {
+			return http.StatusInternalServerError, "保存打回结果失败", nil
+		}
 		service.ScheduleLiveryAuditNotify(pool)
 		return http.StatusOK, "", gin.H{"status": "rejected_editable"}
 	}

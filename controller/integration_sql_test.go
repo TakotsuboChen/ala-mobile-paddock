@@ -52,7 +52,7 @@ func setupTestEnv(t *testing.T) (*pgxpool.Pool, *gin.Engine, func()) {
 		TRUNCATE TABLE admin_auth_sessions, admins, hidden_missing_laps, app_logs,
 		               reset_codes, best_laps, records, laps, pending_regs, sessions, users, configs,
 		               paddock_docs, paddock_doc_assets,
-		               livery_violation_records, livery_feedbacks, livery_pack_downloads, livery_pack_views, livery_edit_locks, livery_submissions, livery_items, livery_packs,
+		               livery_violation_records, livery_feedbacks, livery_pack_downloads, livery_pack_views, livery_edit_locks, livery_submission_review_events, livery_submissions, livery_items, livery_packs,
 		               bot_new_members
 		CASCADE
 	`)

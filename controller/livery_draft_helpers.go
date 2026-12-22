@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/TakotsuboChen/ala-mobile-paddock/common"
 	"github.com/TakotsuboChen/ala-mobile-paddock/middleware"
@@ -188,6 +189,81 @@ func deleteStagingKeysNotInSet(pool *pgxpool.Pool, garage *service.GarageConfig,
 		}
 		service.DeleteLiveryObject(context.Background(), pool, garage, k)
 	}
+}
+
+// insertLiveryReviewEventTx records an immutable moderation review event snapshot (e.g. rejected_editable
+// or re-editable mod_removed) so moderator history survives subsequent submitter withdrawal, edit+resubmit,
+// or draft expiration. Only preview/proof keys are retained; large encrypted .aliv blobs are stripped so they
+// can still be reclaimed when the submitter withdraws or replaces slots.
+func insertLiveryReviewEventTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	subID uuid.UUID,
+	submitterID uuid.UUID,
+	actionType string,
+	targetPackID *uuid.UUID,
+	status string,
+	metaRaw []byte,
+	staged []model.StagedSubmissionItem,
+	proofs []model.ProofImageItem,
+	reviewedBy *uuid.UUID,
+	reviewReason string,
+	penaltyKind string,
+	penaltyDays int,
+	submittedAt time.Time,
+	reviewedAt time.Time,
+) error {
+	eventID, _ := uuid.NewV7()
+	snapItems := make([]model.StagedSubmissionItem, 0, len(staged))
+	retainedSet := make(map[string]struct{}, len(staged)+len(proofs)*2)
+	for _, s := range staged {
+		cp := s
+		cp.BlobKey = ""
+		snapItems = append(snapItems, cp)
+		if k := strings.TrimSpace(cp.PreviewKey); k != "" {
+			retainedSet[k] = struct{}{}
+		}
+	}
+	for _, pr := range proofs {
+		if k := strings.TrimSpace(pr.FullKey); k != "" {
+			retainedSet[k] = struct{}{}
+		}
+		if k := strings.TrimSpace(pr.ThumbKey); k != "" {
+			retainedSet[k] = struct{}{}
+		}
+	}
+	retainedKeys := make([]string, 0, len(retainedSet))
+	for k := range retainedSet {
+		retainedKeys = append(retainedKeys, k)
+	}
+	itemsRaw, _ := json.Marshal(snapItems)
+	proofsRaw, _ := json.Marshal(proofs)
+	if len(metaRaw) == 0 {
+		metaRaw = []byte("{}")
+	}
+	if penaltyKind == "" {
+		penaltyKind = "none"
+	}
+	if submittedAt.IsZero() {
+		submittedAt = reviewedAt
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO livery_submission_review_events (
+			id, submission_id, submitter_id, action_type, target_pack_id, status,
+			meta_json, items_json, proof_images_json, retained_keys,
+			reviewed_by, review_reason, penalty_kind, penalty_days,
+			submitted_at, reviewed_at
+		) VALUES (
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10,
+			$11, $12, $13, $14,
+			$15, $16
+		)
+	`, eventID, subID, submitterID, actionType, targetPackID, status,
+		metaRaw, itemsRaw, proofsRaw, retainedKeys,
+		reviewedBy, reviewReason, penaltyKind, penaltyDays,
+		submittedAt, reviewedAt)
+	return err
 }
 
 func checkSubmissionExpired(

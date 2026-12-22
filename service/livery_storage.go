@@ -133,6 +133,22 @@ func DeleteLiveryObject(ctx context.Context, pool *pgxpool.Pool, garage *GarageC
 	DeleteLiveryObjectByBackend(ctx, pool, garage, key, "")
 }
 
+func isStagingKeyRetainedByReviewHistory(ctx context.Context, pool *pgxpool.Pool, key string) bool {
+	if pool == nil || key == "" {
+		return false
+	}
+	var retained bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM livery_submission_review_events
+			WHERE retained_keys @> ARRAY[$1]::text[]
+		)
+	`, key).Scan(&retained); err != nil {
+		return false
+	}
+	return retained
+}
+
 // DeleteLiveryObjectByBackend removes an object targeting the recorded backend when known.
 func DeleteLiveryObjectByBackend(ctx context.Context, pool *pgxpool.Pool, garage *GarageConfig, key, backend string) {
 	clean := strings.TrimSpace(key)
@@ -140,6 +156,9 @@ func DeleteLiveryObjectByBackend(ctx context.Context, pool *pgxpool.Pool, garage
 		return
 	}
 	if isLiveryStagingKey(clean) {
+		if isStagingKeyRetainedByReviewHistory(ctx, pool, clean) {
+			return
+		}
 		if garage != nil {
 			_ = garage.DeleteObject(ctx, clean)
 		}

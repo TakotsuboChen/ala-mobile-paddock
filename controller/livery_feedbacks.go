@@ -585,7 +585,9 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 			if isOrig && origReturnSnapID != uuid.Nil {
 				metaRaw, _ := json.Marshal(draftMeta)
 				itemsRaw, _ := json.Marshal(draftStaged)
-				tag, _ := tx.Exec(ctx, `
+				var evSubID uuid.UUID
+				var evSubmittedAt, evReviewedAt time.Time
+				updErr := tx.QueryRow(ctx, `
 					UPDATE livery_submissions
 					SET action_type = 'create_pack',
 					    target_pack_id = NULL,
@@ -608,15 +610,30 @@ func MobileLiveryModPackRuling(pool *pgxpool.Pool, garage *service.GarageConfig)
 						ORDER BY reviewed_at DESC NULLS LAST, updated_at DESC
 						LIMIT 1
 					)
-				`, packID, pack.OwnerUserID, metaRaw, itemsRaw, effReason, uid)
-				if tag.RowsAffected() == 0 {
-					_, _ = tx.Exec(ctx, `
+					RETURNING id, created_at, reviewed_at
+				`, packID, pack.OwnerUserID, metaRaw, itemsRaw, effReason, uid).Scan(&evSubID, &evSubmittedAt, &evReviewedAt)
+				if errors.Is(updErr, pgx.ErrNoRows) {
+					evSubID = origReturnSnapID
+					_ = tx.QueryRow(ctx, `
 						INSERT INTO livery_submissions (
 							id, submitter_id, action_type, target_pack_id, base_bundle_version, status,
 							meta_json, items_json, proof_images_json,
 							reviewed_by, review_reason, penalty_kind, penalty_days, reviewed_at
 						) VALUES ($1, $2, 'create_pack', NULL, NULL, 'mod_removed', $3, $4, '[]'::jsonb, $5, $6, 'none', 0, now())
-					`, origReturnSnapID, pack.OwnerUserID, metaRaw, itemsRaw, uid, effReason)
+						RETURNING created_at, reviewed_at
+					`, origReturnSnapID, pack.OwnerUserID, metaRaw, itemsRaw, uid, effReason).Scan(&evSubmittedAt, &evReviewedAt)
+				}
+				if evSubID != uuid.Nil {
+					if evReviewedAt.IsZero() {
+						evReviewedAt = time.Now()
+					}
+					_ = insertLiveryReviewEventTx(
+						ctx, tx,
+						evSubID, pack.OwnerUserID, "create_pack", nil, "mod_removed",
+						metaRaw, draftStaged, nil,
+						&uid, effReason, "none", 0,
+						evSubmittedAt, evReviewedAt,
+					)
 				}
 			} else {
 				tag, _ := tx.Exec(ctx, `
