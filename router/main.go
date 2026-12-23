@@ -114,6 +114,7 @@ func SetupRouter(pool *pgxpool.Pool, garage *service.GarageConfig, buildFS embed
 			authed.POST("/liveries/submissions/:id/commit-edit", controller.MobileLiveryCommitDraftEdit(pool, garage))
 			authed.POST("/liveries/submissions/:id/revert-edit", controller.MobileLiveryRevertDraftEdit(pool, garage))
 			authed.POST("/liveries/submissions/:id/files", controller.MobileLiveryUploadSlotFile(pool, garage))
+			authed.POST("/liveries/submissions/:id/files/swap", controller.MobileLiverySwapSlotFiles(pool, garage))
 			authed.PATCH("/liveries/submissions/:id/files/:slot_key", controller.MobileLiveryUpdateSlotFlags(pool, garage))
 			authed.DELETE("/liveries/submissions/:id/files/:slot_key", controller.MobileLiveryDeleteSlotFile(pool, garage))
 			authed.POST("/liveries/submissions/:id/submit", controller.MobileLiverySubmitDraft(pool, garage))
