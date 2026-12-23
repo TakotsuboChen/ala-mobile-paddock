@@ -3,6 +3,7 @@ package controller
 import (
 	"testing"
 
+	"github.com/TakotsuboChen/ala-mobile-paddock/constant"
 	"github.com/TakotsuboChen/ala-mobile-paddock/model"
 	"github.com/TakotsuboChen/ala-mobile-paddock/service"
 	"github.com/google/uuid"
@@ -199,4 +200,102 @@ func TestBuildModMergedSlotsApprovedHistory(t *testing.T) {
 			t.Fatalf("expected driver diff on pending merge, got changed=%v old=%v", s["driver_changed"], s["old_driver_name"])
 		}
 	})
+
+	t.Run("approved deleted slot keeps snapshot driver and generic slot_label even if later re-uploaded", func(t *testing.T) {
+		staged := []model.StagedSubmissionItem{
+			{
+				SlotKey:      "1:15:helmet_1",
+				Era:          1,
+				TeamID:       15,
+				SlotType:     "helmet_1",
+				DriverName:   "奥斯卡·皮亚斯特里",
+				ChangeStatus: "added",
+				BlobSHA256:   "sha-h1",
+			},
+		}
+		live := []livePackItemSnapshot{
+			{
+				SlotKey:        "1:15:helmet_1",
+				Era:            1,
+				TeamID:         15,
+				SlotType:       "helmet_1",
+				DriverName:     "奥斯卡·皮亚斯特里",
+				BlobSHA256:     "sha-h1",
+				PreviewKey:     "liveries/previews/h1_1.jpg",
+				StorageBackend: "r2",
+				ItemVersion:    1,
+			},
+			{
+				// Re-uploaded later with a different driver after this submission deleted it
+				SlotKey:        "1:15:helmet_2",
+				Era:            1,
+				TeamID:         15,
+				SlotType:       "helmet_2",
+				DriverName:     "兰多·诺里斯",
+				BlobSHA256:     "sha-h2-later",
+				PreviewKey:     "liveries/previews/h2_later.jpg",
+				StorageBackend: "r2",
+				ItemVersion:    2,
+			},
+		}
+		meta := model.SubmissionMeta{
+			DeletedSlotKeys: []string{"1:15:helmet_2"},
+			DeletedSlotSnapshots: []model.DeletedSlotSnapshot{
+				{
+					SlotKey:        "1:15:helmet_2",
+					Era:            1,
+					TeamID:         15,
+					SlotType:       "helmet_2",
+					DriverID:       "oscar-piastri",
+					DriverName:     "奥斯卡·皮亚斯特里",
+					PreviewKey:     "liveries/previews/h2_old.jpg",
+					StorageBackend: "r2",
+				},
+			},
+		}
+		slots, deleted := buildModMergedSlots(resolver, subID, "tester", meta, staged, live, true, true, false)
+		if len(slots) != 1 || slots[0]["slot_label"] != "皮亚斯特里头盔" {
+			t.Fatalf("expected short-name slot_label for helmet_1, got %#v", slots)
+		}
+		if len(deleted) != 1 {
+			t.Fatalf("expected 1 deleted slot, got %d", len(deleted))
+		}
+		if deleted[0]["slot_label"] != "二号车手头盔" {
+			t.Fatalf("expected generic slot_label for deleted helmet_2, got %v", deleted[0]["slot_label"])
+		}
+		if deleted[0]["driver_name"] != "奥斯卡·皮亚斯特里" {
+			t.Fatalf("expected snapshotted driver_name, got %v", deleted[0]["driver_name"])
+		}
+	})
+}
+
+func TestDriverShortNameAndSlotDisplayLabel(t *testing.T) {
+	cases := map[string]string{
+		"马克斯·维斯塔潘":               "维斯塔潘",
+		"夏尔·勒克莱尔":                "勒克莱尔",
+		"奥斯卡·皮亚斯特里":              "皮亚斯特里",
+		"佩德罗·德·拉·罗萨":             "德·拉·罗萨",
+		"保罗·迪·雷斯塔":               "迪·雷斯塔",
+		"胡安·帕布罗·蒙托亚":             "蒙托亚",
+		"周冠宇":                    "周冠宇",
+		"角田裕毅":                   "角田裕毅",
+		"小林可梦伟":                  "小林可梦伟",
+		"熊龙":                     "熊龙",
+		"Jean-Pierre Beltoise":   "Beltoise",
+		"Jacques Villeneuve, Sr.": "Villeneuve",
+	}
+	for in, want := range cases {
+		if got := constant.DriverShortName(in); got != want {
+			t.Fatalf("DriverShortName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := constant.SlotDisplayLabel("helmet_1", "马克斯·维斯塔潘"); got != "维斯塔潘头盔" {
+		t.Fatalf("SlotDisplayLabel helmet_1 = %q", got)
+	}
+	if got := constant.SlotDisplayLabel("helmet_2", "周冠宇"); got != "周冠宇头盔" {
+		t.Fatalf("SlotDisplayLabel helmet_2 zhou = %q", got)
+	}
+	if got := constant.SlotDisplayLabel("helmet_2", ""); got != "二号车手头盔" {
+		t.Fatalf("SlotDisplayLabel helmet_2 empty = %q", got)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -182,10 +183,71 @@ func TeamDisplayHeader(displayTeamName, modelTeamName string) string {
 	return modelTeamName
 }
 
-// SlotDisplayLabel shows "{driverName}头盔" for helmets with a selected driver.
+var surnameParticles = map[string]struct{}{
+	"德":  {},
+	"迪":  {},
+	"达":  {},
+	"冯":  {},
+	"拉":  {},
+	"范":  {},
+	"圣":  {},
+	"麦克": {},
+	"奥":  {},
+	"阿":  {},
+}
+
+// DriverShortName returns the surname/last-name display form for livery market UIs
+// (e.g. "马克斯·维斯塔潘" -> "维斯塔潘", "佩德罗·德·拉·罗萨" -> "德·拉·罗萨"),
+// while preserving East Asian CJK full names without middle dots (e.g. "周冠宇", "角田裕毅").
+func DriverShortName(fullName string) string {
+	s := strings.TrimSpace(fullName)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "·") {
+		rawParts := strings.Split(s, "·")
+		parts := make([]string, 0, len(rawParts))
+		for _, p := range rawParts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				parts = append(parts, p)
+			}
+		}
+		if len(parts) <= 1 {
+			return s
+		}
+		idx := len(parts) - 1
+		for idx > 1 {
+			if _, ok := surnameParticles[parts[idx-1]]; ok {
+				idx--
+			} else {
+				break
+			}
+		}
+		return strings.Join(parts[idx:], "·")
+	}
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return s
+		}
+	}
+	clean := s
+	for _, suf := range []string{", Sr.", ", Jr.", " Sr.", " Jr."} {
+		clean = strings.TrimSuffix(clean, suf)
+	}
+	clean = strings.TrimSpace(clean)
+	fields := strings.Fields(clean)
+	if len(fields) > 1 {
+		return fields[len(fields)-1]
+	}
+	return clean
+}
+
+// SlotDisplayLabel shows "{driverShortName}头盔" for helmets with a selected driver.
 func SlotDisplayLabel(slotType, driverName string) string {
-	if (slotType == "helmet_1" || slotType == "helmet_2") && driverName != "" {
-		return driverName + "头盔"
+	short := DriverShortName(driverName)
+	if (slotType == "helmet_1" || slotType == "helmet_2") && short != "" {
+		return short + "头盔"
 	}
 	return SlotLabel(slotType)
 }

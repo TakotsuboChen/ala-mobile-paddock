@@ -56,6 +56,7 @@ type SubmissionMeta struct {
 	GPName               string                `json:"gp_name,omitempty"`
 	GPSlug               string                `json:"gp_slug,omitempty"`
 	Title                string                `json:"title"`
+	OldTitle             *string               `json:"old_title,omitempty"`
 	Description          string                `json:"description,omitempty"`
 	OldDescription       *string               `json:"old_description,omitempty"`
 	DescriptionProvided  bool                  `json:"description_provided,omitempty"`
