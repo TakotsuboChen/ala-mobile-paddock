@@ -14,6 +14,8 @@ import (
 
 const welcomeDocsURL = "https://paddock.takotsubo.cloud/docs"
 
+const welcomeUnackedPrefix = "您尚未对新人提醒作出回应，无法使用任何指令。"
+
 func formatWelcomeMessage(withAt bool, remaining int) string {
 	body := fmt.Sprintf(
 		"欢迎加入 CAMDA 交流群，请查看我们的官方文档中心，获取最新安装、使用教程，先认真阅读文档再进行操作，复制链接到浏览器打开：\n%s\n\n如已知晓请直接发送“我知道了”4 个字消除新人提醒（无需 @ 机器人或回复此消息），累计 3 次未发送将会被踢出群聊，当前剩余次数：%d",
@@ -23,6 +25,10 @@ func formatWelcomeMessage(withAt bool, remaining int) string {
 		return "\n" + body
 	}
 	return body
+}
+
+func formatWelcomeBlockedMessage(remaining int) string {
+	return welcomeUnackedPrefix + "\n\n" + formatWelcomeMessage(false, remaining)
 }
 
 func isWelcomeTargetGroup(ctx context.Context, pool *pgxpool.Pool, platform BotPlatform, chatID string) bool {
@@ -160,6 +166,6 @@ func HandleNewMemberMessage(ctx context.Context, pool *pgxpool.Pool, platform Bo
 	`, string(platform), chatID, memberID, next)
 	return NewMemberMessageOutcome{
 		Handled: true,
-		Reply:   buildWelcomeResponse(platform, memberID, "", "", false, next),
+		Reply:   plainResp(formatWelcomeBlockedMessage(next)),
 	}
 }

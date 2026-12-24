@@ -49,3 +49,10 @@ func TestFormatWelcomeMessage(t *testing.T) {
 		t.Fatalf("unexpected TG @ mention segment: %#v / %q", tgAt.Segments, tgAt.Text)
 	}
 }
+
+func TestFormatWelcomeBlockedMessage(t *testing.T) {
+	want := "您尚未对新人提醒作出回应，无法使用任何指令。\n\n欢迎加入 CAMDA 交流群，请查看我们的官方文档中心，获取最新安装、使用教程，先认真阅读文档再进行操作，复制链接到浏览器打开：\nhttps://paddock.takotsubo.cloud/docs\n\n如已知晓请直接发送“我知道了”4 个字消除新人提醒（无需 @ 机器人或回复此消息），累计 3 次未发送将会被踢出群聊，当前剩余次数：1"
+	if got := formatWelcomeBlockedMessage(1); got != want {
+		t.Fatalf("unexpected blocked welcome:\ngot:  %q\nwant: %q", got, want)
+	}
+}
