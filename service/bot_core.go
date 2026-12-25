@@ -296,6 +296,33 @@ type BotResponse struct {
 	Segments []BotReplySegment
 }
 
+// MatchesAnyBotCommand reports whether msg matches at least one enabled reply rule
+// without executing any side effects (no DB writes, no code consumption).
+func MatchesAnyBotCommand(ctx context.Context, pool *pgxpool.Pool, msg IncomingBotMessage) bool {
+	rules, _, err := LoadRules(ctx, pool)
+	if err != nil && len(rules) == 0 {
+		return false
+	}
+	return matchesAnyBotCommandInRules(rules, msg)
+}
+
+func matchesAnyBotCommandInRules(rules []BotRule, msg IncomingBotMessage) bool {
+	normalized := strings.ReplaceAll(msg.RawText, "＃", "#")
+	trimmed := strings.TrimSpace(normalized)
+	if trimmed == "" {
+		return false
+	}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Kind != "reply" {
+			continue
+		}
+		if matched, _ := matchRule(rule, normalized, trimmed, msg); matched {
+			return true
+		}
+	}
+	return false
+}
+
 // ProcessBotMessage evaluates BotRules against an inbound message across QQ or Telegram.
 func ProcessBotMessage(ctx context.Context, pool *pgxpool.Pool, msg IncomingBotMessage) (*BotResponse, error) {
 	rules, _, err := LoadRules(ctx, pool)

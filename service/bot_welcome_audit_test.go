@@ -56,3 +56,31 @@ func TestFormatWelcomeBlockedMessage(t *testing.T) {
 		t.Fatalf("unexpected blocked welcome:\ngot:  %q\nwant: %q", got, want)
 	}
 }
+
+func TestBuildNewMemberFollowUpReplyCommandVsChatter(t *testing.T) {
+	cmdReply := buildNewMemberFollowUpReply(PlatformQQ, "OID123", 1, true)
+	if !strings.HasPrefix(cmdReply.Text, welcomeUnackedPrefix+"\n\n") {
+		t.Fatalf("command follow-up should carry blocked prefix, got: %q", cmdReply.Text)
+	}
+	chatReply := buildNewMemberFollowUpReply(PlatformQQ, "OID123", 1, false)
+	if strings.Contains(chatReply.Text, welcomeUnackedPrefix) {
+		t.Fatalf("ordinary chatter follow-up must NOT carry blocked prefix, got: %q", chatReply.Text)
+	}
+	if !strings.HasPrefix(chatReply.Text, "欢迎加入 CAMDA 交流群") {
+		t.Fatalf("ordinary chatter follow-up should start with welcome body, got: %q", chatReply.Text)
+	}
+
+	rules := PresetRules()
+	if !matchesAnyBotCommandInRules(rules, IncomingBotMessage{Platform: PlatformQQ, Scene: "group", RawText: "申请围场通行证#ABCDEF12"}) {
+		t.Fatal("expected reg_code command to match")
+	}
+	if !matchesAnyBotCommandInRules(rules, IncomingBotMessage{Platform: PlatformQQ, Scene: "group", RawText: "查询用户名"}) {
+		t.Fatal("expected query_username command to match")
+	}
+	if matchesAnyBotCommandInRules(rules, IncomingBotMessage{Platform: PlatformQQ, Scene: "group", RawText: "大家好，刚进群"}) {
+		t.Fatal("ordinary chatter must not match any bot command")
+	}
+	if matchesAnyBotCommandInRules(rules, IncomingBotMessage{Platform: PlatformQQ, Scene: "group", RawText: "申请围场通行证"}) {
+		t.Fatal("bare reg keyword without '#' must not match bot command")
+	}
+}

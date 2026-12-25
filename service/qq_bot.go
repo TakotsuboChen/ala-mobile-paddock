@@ -229,7 +229,15 @@ func handleQQGroupAsync(pool *pgxpool.Pool, groupOpenID, memberOpenID, authorNam
 	RememberQQGroup(ctx, pool, groupOpenID)
 
 	if memberOpenID != "" {
-		outcome := HandleNewMemberMessage(ctx, pool, PlatformQQ, groupOpenID, memberOpenID, content)
+		isCommand := MatchesAnyBotCommand(ctx, pool, IncomingBotMessage{
+			Platform:     PlatformQQ,
+			Scene:        "group",
+			ChatID:       groupOpenID,
+			UserIdentity: memberOpenID,
+			DisplayName:  authorName,
+			RawText:      content,
+		})
+		outcome := HandleNewMemberMessage(ctx, pool, PlatformQQ, groupOpenID, memberOpenID, content, isCommand)
 		if outcome.Handled {
 			if outcome.ShouldKick {
 				if err := KickQQGroupMember(ctx, pool, groupOpenID, memberOpenID); err != nil {

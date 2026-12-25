@@ -119,7 +119,9 @@ type NewMemberMessageOutcome struct {
 
 // HandleNewMemberMessage evaluates whether a speaking member is an unacknowledged newcomer.
 // Existing (non-tracked) members are ignored completely.
-func HandleNewMemberMessage(ctx context.Context, pool *pgxpool.Pool, platform BotPlatform, chatID, memberID, rawText string) NewMemberMessageOutcome {
+// When isCommand is true, the reminder prefixes welcomeUnackedPrefix to explain why the command was blocked;
+// ordinary chatter receives the standard welcome reminder without the command-blocked prefix.
+func HandleNewMemberMessage(ctx context.Context, pool *pgxpool.Pool, platform BotPlatform, chatID, memberID, rawText string, isCommand bool) NewMemberMessageOutcome {
 	if chatID == "" || memberID == "" {
 		return NewMemberMessageOutcome{}
 	}
@@ -166,6 +168,13 @@ func HandleNewMemberMessage(ctx context.Context, pool *pgxpool.Pool, platform Bo
 	`, string(platform), chatID, memberID, next)
 	return NewMemberMessageOutcome{
 		Handled: true,
-		Reply:   plainResp(formatWelcomeBlockedMessage(next)),
+		Reply:   buildNewMemberFollowUpReply(platform, memberID, next, isCommand),
 	}
+}
+
+func buildNewMemberFollowUpReply(platform BotPlatform, memberID string, remaining int, isCommand bool) *BotResponse {
+	if isCommand {
+		return plainResp(formatWelcomeBlockedMessage(remaining))
+	}
+	return buildWelcomeResponse(platform, memberID, "", "", false, remaining)
 }

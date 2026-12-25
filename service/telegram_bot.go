@@ -351,9 +351,25 @@ func handleTGMessageAsync(pool *pgxpool.Pool, m *tgMessage) {
 		WHERE telegram_id = $1 AND COALESCE(telegram_username, '') <> $2
 	`, m.From.ID, tgUN)
 
+	if strings.TrimSpace(m.Text) == "" {
+		return
+	}
+
+	botUN := ensureTelegramBotUsername(ctx, pool)
+	cleaned := StripBotMentionUTF16(m.Text, m.Entities, botUN)
+
 	// Newcomer reminder check on normal group messages (legacy members are unaffected).
-	if (m.Chat.Type == "group" || m.Chat.Type == "supergroup") && len(m.NewChatMembers) == 0 && m.LeftChatMember == nil && strings.TrimSpace(m.Text) != "" {
-		outcome := HandleNewMemberMessage(ctx, pool, PlatformTelegram, strconv.FormatInt(m.Chat.ID, 10), strconv.FormatInt(m.From.ID, 10), m.Text)
+	if (m.Chat.Type == "group" || m.Chat.Type == "supergroup") && len(m.NewChatMembers) == 0 && m.LeftChatMember == nil {
+		isCommand := MatchesAnyBotCommand(ctx, pool, IncomingBotMessage{
+			Platform:         PlatformTelegram,
+			Scene:            m.Chat.Type,
+			ChatID:           strconv.FormatInt(m.Chat.ID, 10),
+			UserIdentity:     strconv.FormatInt(m.From.ID, 10),
+			DisplayName:      strings.TrimSpace(m.From.FirstName + " " + m.From.LastName),
+			TelegramUsername: tgUN,
+			RawText:          cleaned,
+		})
+		outcome := HandleNewMemberMessage(ctx, pool, PlatformTelegram, strconv.FormatInt(m.Chat.ID, 10), strconv.FormatInt(m.From.ID, 10), m.Text, isCommand)
 		if outcome.Handled {
 			if outcome.ShouldKick {
 				if err := KickTelegramMember(ctx, pool, m.Chat.ID, m.From.ID); err != nil {
@@ -368,13 +384,6 @@ func handleTGMessageAsync(pool *pgxpool.Pool, m *tgMessage) {
 			return
 		}
 	}
-
-	if strings.TrimSpace(m.Text) == "" {
-		return
-	}
-
-	botUN := ensureTelegramBotUsername(ctx, pool)
-	cleaned := StripBotMentionUTF16(m.Text, m.Entities, botUN)
 
 	userID := strconv.FormatInt(m.From.ID, 10)
 	if m.Chat.Type == "private" {
