@@ -4547,6 +4547,8 @@ func MobileLiveryModTrialManifest(pool *pgxpool.Pool) gin.HandlerFunc {
 		}
 		if targetPackID != nil {
 			if liveItems, lErr := loadLivePackItems(ctx, pool, *targetPackID); lErr == nil {
+				urlResolver := service.ResolveLiveryURLResolver(ctx, pool)
+				dlNow := time.Now()
 				for _, li := range liveItems {
 					if _, replaced := stagedSet[li.SlotKey]; replaced {
 						continue
@@ -4558,7 +4560,7 @@ func MobileLiveryModTrialManifest(pool *pgxpool.Pool) gin.HandlerFunc {
 					if fo, ok := flagMap[li.SlotKey]; ok {
 						pm, fm = fo.PaintMetallic, fo.FinishMatte
 					}
-					trialItems = append(trialItems, gin.H{
+					itemObj := gin.H{
 						"slot_key":         li.SlotKey,
 						"era":              li.Era,
 						"team_id":          li.TeamID,
@@ -4569,7 +4571,11 @@ func MobileLiveryModTrialManifest(pool *pgxpool.Pool) gin.HandlerFunc {
 						"blob_sha256":      li.BlobSHA256,
 						"blob_size":        li.BlobSize,
 						"trial_blob_url":   fmt.Sprintf("/v1/liveries/mod/submissions/%s/trial-blob/%s", subID.String(), li.SlotKey),
-					})
+					}
+					if cdnURL := urlResolver.BlobCDNURL(li.BlobKey, li.StorageBackend, dlNow); cdnURL != "" {
+						itemObj["cdn_url"] = cdnURL
+					}
+					trialItems = append(trialItems, itemObj)
 				}
 			}
 		}
@@ -4637,7 +4643,8 @@ func MobileLiveryModTrialBlob(pool *pgxpool.Pool, garage *service.GarageConfig) 
 						SELECT blob_key, storage_backend FROM livery_items
 						WHERE pack_id = $1 AND era = $2 AND team_id = $3 AND slot_type = $4
 					`, *targetPackID, era, tid, sType).Scan(&blobKey, &backend); qErr == nil && blobKey != "" {
-						service.StreamLiveryObject(c, ctx, pool, garage, blobKey, backend, "application/octet-stream", "no-store", false)
+						allowRedirect := strings.TrimSpace(c.Query("proxy")) != "1"
+						service.StreamLiveryObject(c, ctx, pool, garage, blobKey, backend, "application/octet-stream", "no-store", allowRedirect)
 						return
 					}
 				}

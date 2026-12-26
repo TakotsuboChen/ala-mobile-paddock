@@ -1463,6 +1463,209 @@ func TestLiveryR2NationwidePublishGateAndModeratorNote(t *testing.T) {
 	}
 }
 
+func TestLiveryModTrial_InheritedSlotUsesCDNAndProxyFallback(t *testing.T) {
+	garageStore := map[string][]byte{}
+	pool, r, _, cleanup := setupLiveryR2Env(t, nil, garageStore)
+	defer cleanup()
+	ctx := context.Background()
+
+	var r2Mu sync.Mutex
+	r2Store := map[string][]byte{}
+	r2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/trial-r2-bucket/")
+		r2Mu.Lock()
+		defer r2Mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			r2Store[key] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := r2Store[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodHead:
+			if _, ok := r2Store[key]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer r2Srv.Close()
+
+	// Enable R2 + split blob CDN domain in configs.
+	r2Configs := map[string]string{
+		"livery_storage_mode":     "r2",
+		"livery_r2_endpoint":      r2Srv.URL,
+		"livery_r2_bucket":        "trial-r2-bucket",
+		"livery_r2_access_key_id": "test-ak",
+		"livery_r2_secret_key":    "test-sk",
+		"livery_public_base":      "https://cdn-trial.example.com",
+		"livery_blob_public_base": "https://cdn-blob-trial.example.com",
+		"livery_cdn_auto_warm":    "false",
+	}
+	for k, v := range r2Configs {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO configs (key, value) VALUES ($1, $2)
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+		`, k, v); err != nil {
+			t.Fatalf("seed config %s: %v", k, err)
+		}
+	}
+
+	authorID, authorTok := insertDriverUserWithSession(t, ctx, pool, "TrialCDNAuthor")
+	modID, modTok := insertDriverUserWithSession(t, ctx, pool, "TrialCDNMod")
+	_, _ = pool.Exec(ctx, `UPDATE users SET is_livery_moderator = TRUE WHERE id = $1`, modID)
+
+	// Seed a published R2 pack with 2 slots: 1:10:livery and 1:10:suit.
+	packID, _ := uuid.NewV7()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO livery_packs (
+			id, owner_user_id, category, pack_kind, era, title,
+			is_original, description, cover_key, cover_backend, bundle_version
+		) VALUES (
+			$1, $2, 'fictional', 'pack', 1, 'Trial CDN Pack',
+			false, 'desc', 'liveries/previews/cover_1.jpg', 'r2', 1
+		)
+	`, packID, authorID); err != nil {
+		t.Fatalf("seed pack: %v", err)
+	}
+
+	suitBlobKey := "liveries/blobs/inherited_suit_1.aliv"
+	suitBlobBytes := []byte("ALIV1_INHERITED_SUIT_BYTES")
+	r2Store[suitBlobKey] = suitBlobBytes
+	garageStore["/avatars/"+suitBlobKey] = suitBlobBytes
+
+	liveryBlobKey := "liveries/blobs/inherited_livery_1.aliv"
+	liveryBlobBytes := []byte("ALIV1_OLD_LIVERY_BYTES")
+	r2Store[liveryBlobKey] = liveryBlobBytes
+
+	item1ID, _ := uuid.NewV7()
+	item2ID, _ := uuid.NewV7()
+	for _, row := range []struct {
+		id      uuid.UUID
+		slot    string
+		carDrv  int
+		blobKey string
+		size    int
+		sha     string
+	}{
+		{item1ID, "livery", 10, liveryBlobKey, len(liveryBlobBytes), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{item2ID, "suit", 10, suitBlobKey, len(suitBlobBytes), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO livery_items (
+				id, pack_id, era, team_id, slot_type, car_or_driver_id,
+				paint_metallic, finish_matte, canonical_name,
+				preview_key, blob_key, storage_backend, blob_sha256, blob_size,
+				item_version, author_user_id, sort_order
+			) VALUES (
+				$1, $2, 1, 10, $3, $4,
+				0, 0, 'slot',
+				'liveries/previews/p.jpg', $5, 'r2', $6, $7,
+				1, $8, 1
+			)
+		`, row.id, packID, row.slot, row.carDrv, row.blobKey, row.sha, row.size, authorID); err != nil {
+			t.Fatalf("seed item %s: %v", row.slot, err)
+		}
+	}
+
+	// Create update submission modifying only 1:10:livery (staged in Garage); 1:10:suit stays inherited (R2).
+	subRes := doJSON(t, r, "POST", "/v1/liveries/submissions", authorTok, map[string]any{
+		"action_type":    "update_item",
+		"target_pack_id": packID.String(),
+		"category":       "fictional",
+		"pack_kind":      "pack",
+		"era":            1,
+		"title":          "Trial CDN Pack",
+		"is_original":    false,
+		"description":    "updated",
+	})
+	if subRes.Code != 200 {
+		t.Fatalf("create update draft failed: %d %s", subRes.Code, subRes.Body.String())
+	}
+	var subOut struct {
+		SubmissionID string `json:"submission_id"`
+	}
+	_ = json.Unmarshal(subRes.Body.Bytes(), &subOut)
+
+	png2048 := makeTestPNG(t, 2048, 2048, color.RGBA{R: 12, G: 180, B: 220, A: 255})
+	upSlot := doMultipartLiveryFile(t, r, "/v1/liveries/submissions/"+subOut.SubmissionID+"/files", authorTok, map[string]string{
+		"era":       "1",
+		"team_id":   "10",
+		"slot_type": "livery",
+	}, "car.png", png2048)
+	if upSlot.Code != 200 {
+		t.Fatalf("upload staged slot failed: %d %s", upSlot.Code, upSlot.Body.String())
+	}
+	if subCommit := doJSON(t, r, "POST", "/v1/liveries/submissions/"+subOut.SubmissionID+"/submit", authorTok, map[string]any{
+		"update_note": "swap livery only",
+	}); subCommit.Code != 200 {
+		t.Fatalf("submit failed: %d %s", subCommit.Code, subCommit.Body.String())
+	}
+	if claimRec := doJSON(t, r, "POST", "/v1/liveries/mod/submissions/"+subOut.SubmissionID+"/claim", modTok, nil); claimRec.Code != 200 {
+		t.Fatalf("claim failed: %d %s", claimRec.Code, claimRec.Body.String())
+	}
+
+	// 1. trial-manifest: staged slot has empty cdn_url; inherited R2 slot carries cdn_url.
+	manRec := doJSON(t, r, "GET", "/v1/liveries/mod/submissions/"+subOut.SubmissionID+"/trial-manifest", modTok, nil)
+	if manRec.Code != 200 {
+		t.Fatalf("trial-manifest failed: %d %s", manRec.Code, manRec.Body.String())
+	}
+	var manPayload struct {
+		Items []struct {
+			SlotKey      string `json:"slot_key"`
+			TrialBlobURL string `json:"trial_blob_url"`
+			CDNURL       string `json:"cdn_url"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(manRec.Body.Bytes(), &manPayload)
+	if len(manPayload.Items) != 2 {
+		t.Fatalf("expected 2 trial items, got %d (%s)", len(manPayload.Items), manRec.Body.String())
+	}
+	byKey := map[string]struct{ trialURL, cdnURL string }{}
+	for _, it := range manPayload.Items {
+		byKey[it.SlotKey] = struct{ trialURL, cdnURL string }{it.TrialBlobURL, it.CDNURL}
+	}
+	if byKey["1:10:livery"].cdnURL != "" {
+		t.Fatalf("staged slot must not advertise cdn_url, got %q", byKey["1:10:livery"].cdnURL)
+	}
+	wantCDN := "https://cdn-blob-trial.example.com/" + suitBlobKey
+	if byKey["1:10:suit"].cdnURL != wantCDN {
+		t.Fatalf("inherited R2 slot cdn_url mismatch: got %q want %q", byKey["1:10:suit"].cdnURL, wantCDN)
+	}
+
+	// 2. trial-blob on staged slot: always 200 direct stream (never 302).
+	stagedBlobRec := doJSON(t, r, "GET", byKey["1:10:livery"].trialURL, modTok, nil)
+	if stagedBlobRec.Code != 200 || stagedBlobRec.Body.Len() == 0 {
+		t.Fatalf("staged trial-blob expected 200, got %d len=%d", stagedBlobRec.Code, stagedBlobRec.Body.Len())
+	}
+
+	// 3. trial-blob on inherited R2 slot: default 302 redirect to CDN with Cache-Control: no-store.
+	inhRedirRec := doJSON(t, r, "GET", byKey["1:10:suit"].trialURL, modTok, nil)
+	if inhRedirRec.Code != http.StatusFound {
+		t.Fatalf("inherited R2 trial-blob expected 302, got %d", inhRedirRec.Code)
+	}
+	if loc := inhRedirRec.Header().Get("Location"); loc != wantCDN {
+		t.Fatalf("inherited R2 trial-blob redirect Location mismatch: got %q want %q", loc, wantCDN)
+	}
+	if cc := inhRedirRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("inherited R2 trial-blob Cache-Control expected no-store, got %q", cc)
+	}
+
+	// 4. trial-blob on inherited R2 slot with ?proxy=1: 200 direct stream from VPS fallback.
+	inhProxyRec := doJSON(t, r, "GET", byKey["1:10:suit"].trialURL+"?proxy=1", modTok, nil)
+	if inhProxyRec.Code != http.StatusOK || !bytes.Equal(inhProxyRec.Body.Bytes(), suitBlobBytes) {
+		t.Fatalf("inherited R2 trial-blob ?proxy=1 expected 200 with exact bytes, got code=%d len=%d", inhProxyRec.Code, inhProxyRec.Body.Len())
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
